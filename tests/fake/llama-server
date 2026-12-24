@@ -3,9 +3,10 @@
 
 It answers at once and only claims to have taken time. FAKE holds the ways it misbehaves:
 old (knows no guessers), nocard (sees no graphics card), wrong (bad answers with a guesser),
-breaks (dies in a long answer with a guesser), even (nothing is faster than stock), dead (never starts)
+breaks (dies in a long answer with a guesser), even (nothing is faster than stock), dead (never starts),
+slow (really takes some time)
 """
-import json, os, re, sys
+import json, os, re, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 fake, args = os.environ.get("FAKE", "").split(), sys.argv[1:]
@@ -50,6 +51,7 @@ class Server(BaseHTTPRequestHandler):
         if self.path == "/apply-template":
             return self.reply(json.dumps({"prompt": "<user>" + q["messages"][0]["content"] + "<model>"}).encode())
         prompt, n = q["prompt"], q["n_predict"]
+        time.sleep(0.3 if "slow" in fake else 0)
         if "breaks" in fake and guesses and n >= 1000:
             os._exit(1)
         speed, text = write, "word " * n

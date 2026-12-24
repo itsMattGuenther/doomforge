@@ -14,6 +14,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::HashMap,
     fs::File,
     io,
@@ -289,6 +290,9 @@ pub fn reason(i: usize, trials: &[Trial]) -> String {
     if t.label == WINNER {
         return if t.kept { "won again: KEPT" } else if t.why.is_some() { "failed the check" } else { "lost the rematch" }.into();
     }
+    if t.busy.is_some() {
+        return "disturbed: dropped".into();
+    }
     let best = trials[..i].iter().rev().find(|t| t.kept).unwrap_or(&trials[0]).speed.as_ref();
     let Some(best) = best else { return String::new() };
     let (change, noise) = (speed.write / best.write - 1.0, margin(speed, best));
@@ -300,7 +304,6 @@ pub fn reason(i: usize, trials: &[Trial]) -> String {
     }
     match t.kept {
         true => "faster: KEPT".into(),
-        false if t.busy.is_some() => "disturbed: dropped".into(),
         false if change < -noise => "slower: dropped".into(),
         // say what is known and what isn't, instead of calling it a loss
         false => format!("{:+.0}% ±{:.0}%: can't tell", change * 100.0, noise * 100.0),
@@ -387,8 +390,8 @@ impl Job {
     fn tune(&self, tx: &Sender<Event>) -> Result<Outcome, String> {
         let mut trials: Vec<Trial> = Vec::new();
         let _ = tx.send(Event::Plan(plan(&[], &ideas(&self.model, &self.rig, &self.engine, false))));
-        let mut retries = 2;
-        let mut run = |step: usize, test: Test| -> Result<Report, String> {
+        let retries = Cell::new(2);
+        let run = |step: usize, test: Test| -> Result<Report, String> {
             loop {
                 let _ = tx.send(Event::Step(step));
                 let result = self.measure(&test, tx);
@@ -396,8 +399,8 @@ impl Job {
                     return Err("stopped".into());
                 }
                 // Something got in the way, so that time isn't fair. Don't keep trying: it may be there to stay.
-                if result.busy.is_some() && retries > 0 {
-                    retries -= 1;
+                if result.busy.is_some() && retries.get() > 0 {
+                    retries.set(retries.get() - 1);
                     continue;
                 }
                 return Ok(result);
@@ -462,6 +465,7 @@ impl Job {
         let (mut before, mut after, mut note) = (first.clone(), first.clone(), None);
         if !args.is_empty() {
             let _ = tx.send(Event::Plan(plan(&trials, &[])));
+            retries.set(2); // this one decides, so it gets its own second chances
             let mut old = run(trials.len(), Test { args: &[], last: true })?;
             unsteady(&mut old);
             record(&mut trials, AGAIN, &[], &old, false);
@@ -471,6 +475,10 @@ impl Job {
             if let (Some(o), Some(n)) = (&old.speed, &new.speed) {
                 (before, after) = (o.clone(), n.clone());
                 holds = proven(n, o, &gains) && proven(&average(&best, n), &average(&first, o), &gains);
+            }
+            if let Some(name) = old.busy.as_ref().or(new.busy.as_ref()) {
+                note = Some(format!("{name} was using your graphics card during the last race. That isn't fair, so nothing was kept. Close it and tune again."));
+                holds = false;
             }
             if holds {
                 note = worse(old.quiz, new.quiz).or(new.why.clone());

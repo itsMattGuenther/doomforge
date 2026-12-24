@@ -105,6 +105,14 @@ fn a_winner_that_breaks_down_loses() {
 }
 
 #[test]
+fn an_unfair_race_has_no_winner() {
+    let r = Home::new("taken").tune("slow", "taken");
+    assert_eq!(settings(&r), "");
+    assert!(tests(&r)[1..].iter().all(|t| t.1 == "disturbed: dropped"), "{r:#}");
+    assert!(r["disturbed"].as_str().unwrap().contains("Another program also used your graphics card"));
+}
+
+#[test]
 fn stock_can_win() {
     let r = Home::new("even").tune("even", "normal");
     assert_eq!((settings(&r).as_str(), &r["stock_was_fastest"]), ("", &true.into()));
