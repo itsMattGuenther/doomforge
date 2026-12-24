@@ -1,0 +1,19 @@
+[package]
+name = "doomforge"
+version = "0.1.0"
+edition = "2024"
+description = "Tunes local AI models to the machine it runs on. Loudly."
+license = "MIT"
+repository = "https://github.com/itsMattGuenther/doomforge"
+
+[dependencies]
+libc = "0.2"
+ratatui = "0.30"
+rodio = { version = "0.23", default-features = false, features = ["playback", "wav", "mp3", "vorbis", "flac"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
