@@ -1,26 +1,28 @@
 //! The tuner. Starts llama-server with one group of settings at a time, measures how fast the
-//! model reads and writes, and keeps a setting only when the gain is bigger than the noise and
-//! shows up again on a fresh start.
+//! model reads and writes, and keeps a setting only when the gain is bigger than the noise, shows
+//! up again on a fresh start with new questions, and doesn't cost any right answers.
 //!
 //! It only touches speed settings, never how the model picks its words. The exact wording can still
 //! differ: llama.cpp rounds a little differently when it works in bigger groups.
 use crate::{
-    gguf::{Model, Speedup},
+    engine::Engine,
+    exam::{self, Work},
+    gguf::{Guesser, Model},
+    http::{self, Question},
     rig::{self, Rig},
     store,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs::File,
-    io::{self, BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    io,
+    net::TcpListener,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
@@ -28,10 +30,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Tokens per second, and what it took.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Speed {
-    pub write: f64, // tokens per second while answering
-    pub read: f64,  // tokens per second while taking in the prompt
+    pub write: f64, // while answering
+    pub read: f64,  // while taking in the prompt
+    #[serde(default)]
+    pub edit: f64, // while writing out a given text with a small change; 0: not timed
     pub vram_mib: u64,
     /// How far off `write` could be: its standard error over the rounds, 0.03 = 3%.
     pub noise: f64,
@@ -39,18 +44,36 @@ pub struct Speed {
     pub free_mib: u64, // graphics memory still empty with the model loaded
 }
 
+/// One timed answer, kept so anyone can check the sums.
 #[derive(Clone, Serialize, Deserialize)]
+pub struct Timed {
+    pub code: bool, // or else a story
+    pub tokens: f64,
+    pub ms: f64,
+    pub guessed: u64,
+    pub right: u64,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Trial {
     pub label: String,
     pub args: Vec<String>,
-    pub speed: Option<Speed>, // None: it didn't start
+    pub speed: Option<Speed>, // None: it couldn't run
     pub kept: bool,
     /// Another program that kept the graphics card busy during this test.
     #[serde(default)]
     pub busy: Option<String>,
+    /// What went wrong, if it couldn't run.
+    #[serde(default)]
+    pub why: Option<String>,
+    /// Right answers in the open-book quiz. Only the last race has one.
+    #[serde(default)]
+    pub quiz: Option<u32>,
+    #[serde(default)]
+    pub answers: Vec<Timed>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Outcome {
     pub context: u64,
     pub before: Speed,
@@ -58,13 +81,37 @@ pub struct Outcome {
     pub args: Vec<String>,
     pub trials: Vec<Trial>,
     pub command: Vec<String>,
+    /// Something the person should know about this result.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl Outcome {
+    /// Tests that couldn't run at all, so nobody knows how fast they would have been.
+    pub fn unknown(&self) -> usize {
+        self.trials.iter().filter(|t| t.speed.is_none()).count()
+    }
+    /// Right answers before and after, when both took the quiz.
+    pub fn quiz(&self) -> Option<(u32, u32)> {
+        let of = |label: &str| self.trials.iter().find(|t| t.label == label).and_then(|t| t.quiz);
+        Some((of(AGAIN)?, of(WINNER)?))
+    }
+}
+
+/// A test in the plan, and how long it takes compared to the first one.
+#[derive(Clone)]
+pub struct Step {
+    pub label: String,
+    pub weight: f32,
 }
 
 pub enum Event {
-    /// The tests to come. Sent again when the first result changes the plan.
-    Plan(Vec<String>),
+    /// The tests to come. Sent again when a result changes the plan.
+    Plan(Vec<Step>),
     /// Which test of the plan is starting, counted from 0.
     Step(usize),
+    /// How many seconds a test of weight 1 will take on this PC.
+    Pace(f32),
     /// What it's doing, and how far into the test that is, 0 to 1.
     Phase(&'static str, f32),
     Live(f64),
@@ -76,12 +123,22 @@ pub enum Event {
     Cancelled,
 }
 
+pub const STOCK: &str = "stock settings";
+pub const AGAIN: &str = "stock settings, again";
+pub const WINNER: &str = "the winner, again";
+pub const ECHO: &str = "reuse your own text";
+pub const CACHE: &str = "keep the busiest experts close";
+const PACK: &str = "pack the card tighter";
+const BITES: &str = "bigger reading bites";
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
-    Helper,
+    Cache,
     Memory,
     Threads,
     Batch,
+    Helper,
+    Echo,
 }
 
 struct Idea {
@@ -94,49 +151,112 @@ fn idea(kind: Kind, label: impl Into<String>, args: &[&str]) -> Idea {
     Idea { kind, label: label.into(), args: args.iter().map(|a| a.to_string()).collect() }
 }
 
-/// Later settings replace earlier ones that use the same flag. Every flag here takes one value.
-fn merge(base: &[String], extra: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for pair in base.chunks(2).filter(|p| !extra.chunks(2).any(|e| e[0] == p[0])).chain(extra.chunks(2)) {
-        out.extend_from_slice(pair);
+/// Splits settings into a flag and its value, if it has one.
+pub fn settings(args: &[String]) -> Vec<&[String]> {
+    let (mut out, mut rest) = (Vec::new(), args);
+    while !rest.is_empty() {
+        let (one, more) = rest.split_at(if rest.get(1).is_some_and(|v| !v.starts_with('-')) { 2 } else { 1 });
+        out.push(one);
+        rest = more;
     }
     out
 }
 
-fn ideas(model: &Model, rig: &Rig, spills: bool) -> Vec<Idea> {
-    let mut out = Vec::new();
-    match &model.speedup {
-        Some(Speedup::BuiltIn) => {
-            out.push(idea(Kind::Helper, "built-in guesser", &["--spec-type", "draft-mtp"]));
-            out.push(idea(Kind::Helper, "built-in guesser, bolder", &["--spec-type", "draft-mtp", "--spec-draft-n-max", "6"]));
+/// Later settings replace earlier ones that use the same flag.
+fn merge(base: &[String], extra: &[String]) -> Vec<String> {
+    let extra = settings(extra);
+    let kept = settings(base).into_iter().filter(|b| !extra.iter().any(|e| e[0] == b[0]));
+    kept.chain(extra.iter().copied()).flatten().cloned().collect()
+}
+
+const GUESSING: [&str; 3] = ["--spec-type", "-md", "--spec-draft-n-max"];
+
+impl Idea {
+    /// The settings to try, on top of the best so far.
+    fn on(&self, best: &[String]) -> Vec<String> {
+        match self.kind {
+            // one guesser at a time
+            Kind::Helper => merge(&settings(best).into_iter().filter(|s| !GUESSING.contains(&s[0].as_str())).flatten().cloned().collect::<Vec<_>>(), &self.args),
+            // this one works together with a real guesser
+            Kind::Echo => match best.iter().position(|a| a == "--spec-type").and_then(|i| best.get(i + 1)) {
+                Some(kind) => merge(best, &["--spec-type".into(), format!("{kind},{}", self.args[1])]),
+                None => merge(best, &self.args),
+            },
+            _ => merge(best, &self.args),
         }
-        Some(Speedup::File { path, kind }) => {
-            let path = path.to_string_lossy();
-            let bold = if *kind == "draft-dflash" { "15" } else { "6" };
-            out.push(idea(Kind::Helper, "guesser file", &["--spec-type", kind, "-md", &path]));
-            out.push(idea(Kind::Helper, "guesser file, bolder", &["--spec-type", kind, "-md", &path, "--spec-draft-n-max", bold]));
-        }
-        None => {}
     }
+}
+
+/// How far ahead each kind of guesser may look, the usual choice first.
+fn lengths(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "draft-dflash" => &["3", "7", "15"],
+        "draft-dspark" => &["3", "7"],
+        _ => &["3", "2", "5"],
+    }
+}
+
+/// What's worth trying. Reading comes first, because guessers make the times jumpy.
+fn ideas(model: &Model, rig: &Rig, engine: &Engine, spills: bool) -> Vec<Idea> {
+    let mut out = Vec::new();
     if spills {
         if rig.gpu.is_some() {
-            out.push(idea(Kind::Memory, "pack the card tighter", &["-fitt", "768"]));
+            if model.experts > 0 {
+                // mmap keeps it off a faster path that is reported to give wrong answers: llama.cpp issue 34508
+                out.push(idea(Kind::Cache, CACHE, &["--moe-cache-fit", "-lm", "mmap"]));
+            }
+            out.push(idea(Kind::Memory, PACK, &["-fitt", "768"]));
         }
         for n in [rig.cores / 2, rig.cores * 3 / 4] {
             if n > 0 {
                 out.push(idea(Kind::Threads, format!("{n} CPU workers"), &["-t", &n.to_string()]));
             }
         }
+        out.push(idea(Kind::Batch, format!("{BITES} (1024)"), &["-ub", "1024"]));
     }
-    out.push(idea(Kind::Batch, "bigger reading bites (1024)", &["-ub", "1024"]));
-    out.push(idea(Kind::Batch, "bigger reading bites (2048)", &["-ub", "2048"]));
+    out.push(idea(Kind::Batch, format!("{BITES} (2048)"), &["-ub", "2048"]));
+    for guesser in &model.guessers {
+        let (name, kind, file) = match guesser {
+            Guesser::BuiltIn => ("built-in guesser", "draft-mtp", None),
+            Guesser::File { path, kind } => ("guesser file", *kind, Some(path.to_string_lossy())),
+        };
+        for n in lengths(kind) {
+            let mut args = vec!["--spec-type", kind, "--spec-draft-n-max", n];
+            args.extend(file.iter().flat_map(|f| ["-md", f]));
+            out.push(idea(Kind::Helper, format!("{name}, {n} ahead"), &args));
+        }
+    }
+    out.push(idea(Kind::Echo, ECHO, &["--spec-type", "ngram-mod"]));
+    out.retain(|i| engine.takes(&i.args));
     out
 }
 
-/// The tests by name: stock, every idea, then the proof round.
-fn plan_labels(ideas: &[Idea]) -> Vec<String> {
-    let names = ideas.iter().map(|i| i.label.as_str());
-    ["stock settings"].into_iter().chain(names).chain(["stock settings, again", "the winner, again"]).map(String::from).collect()
+/// This model has a guesser, but the engine is too old to use it.
+pub fn too_old_for(model: &Model, engine: &Engine) -> bool {
+    !model.guessers.is_empty() && !ideas(model, &Rig::default(), engine, false).iter().any(|i| i.kind == Kind::Helper)
+}
+
+/// Every test: stock, the ideas that are left, then the last race.
+fn plan(done: &[Trial], ideas: &[Idea]) -> Vec<Step> {
+    let step = |label: &str, weight| Step { label: label.into(), weight };
+    let mut out: Vec<Step> = done.iter().map(|t| step(&t.label, weight(&t.args))).collect();
+    if done.is_empty() {
+        out.push(step(STOCK, 1.0));
+    }
+    let guesses = ideas.iter().any(|i| i.kind == Kind::Helper);
+    out.extend(ideas.iter().map(|i| step(&i.label, if i.kind == Kind::Echo && guesses { 2.0 } else { weight(&i.args) })));
+    out.extend([step(AGAIN, 1.8), step(WINNER, if guesses { 2.8 } else { 1.8 })]);
+    out
+}
+fn weight(args: &[String]) -> f32 {
+    if rounds(args) > ROUNDS { 2.0 } else { 1.0 }
+}
+
+const ROUNDS: u32 = 2;
+/// Guessers do better on one text than on another, so they need more rounds for a fair average.
+fn rounds(args: &[String]) -> u32 {
+    let guesses = |a: &String| a.starts_with("draft-");
+    if args.iter().any(guesses) { ROUNDS * 3 } else { ROUNDS }
 }
 
 /// Two speeds closer than this can't be told apart: twice the combined timing error, at least 3%.
@@ -144,51 +264,52 @@ fn margin(a: &Speed, b: &Speed) -> f64 {
     (2.0 * a.noise.hypot(b.noise)).max(0.03)
 }
 
-/// Is `new` really faster than `old`, beyond the noise? Reading only counts for reading settings.
-fn wins(new: &Speed, old: &Speed, reading: bool) -> bool {
-    let noise = margin(new, old);
-    if reading {
-        new.read > old.read * 1.10 && new.write >= old.write * (1.0 - noise)
-    } else {
-        new.write > old.write * (1.0 + noise)
+/// Is `new` really faster than `old`, beyond the noise? Faster reading or editing must not cost writing speed.
+fn wins(new: &Speed, old: &Speed, kind: Kind) -> bool {
+    let holds = new.write >= old.write * (1.0 - margin(new, old));
+    match kind {
+        Kind::Batch => new.read > old.read * 1.10 && holds,
+        Kind::Echo => old.edit > 0.0 && new.edit > old.edit * 1.3 && holds,
+        _ => new.write > old.write * (1.0 + margin(new, old)),
     }
 }
 
-/// The rematch: a clear gain in either is enough, as long as writing didn't pay for it.
-fn proven(new: &Speed, old: &Speed, reads: bool) -> bool {
-    wins(new, old, false) || (reads && wins(new, old, true))
+/// The last race: a clear gain in anything it was kept for is enough.
+fn proven(new: &Speed, old: &Speed, gains: &[Kind]) -> bool {
+    wins(new, old, Kind::Helper) || gains.iter().any(|g| wins(new, old, *g))
 }
 
 /// Why a test was kept or dropped, in a few words.
-pub fn reason(i: usize, trials: &[Trial]) -> &'static str {
+pub fn reason(i: usize, trials: &[Trial]) -> String {
     let t = &trials[i];
-    let Some(speed) = &t.speed else { return "didn't start: skipped" };
-    if t.label.starts_with("stock settings") {
-        return "the one to beat";
+    let Some(speed) = &t.speed else { return "couldn't run".into() };
+    if t.label.starts_with(STOCK) {
+        return "the one to beat".into();
     }
-    if t.label == "the winner, again" {
-        return if t.kept { "won again: KEPT" } else { "lost the rematch" };
+    if t.label == WINNER {
+        return if t.kept { "won again: KEPT" } else if t.why.is_some() { "failed the check" } else { "lost the rematch" }.into();
     }
-    let reading = t.label.starts_with("bigger reading bites");
     let best = trials[..i].iter().rev().find(|t| t.kept).unwrap_or(&trials[0]).speed.as_ref();
-    let change = best.map_or(0.0, |b| (speed.write / b.write - 1.0) / margin(speed, b));
-    match (t.kept, reading) {
-        (true, true) => "reads faster: KEPT",
-        (true, false) => "faster: KEPT",
-        _ if change < -1.0 => "slower: dropped",
-        (_, true) => "reads no faster",
-        _ => "too close to call",
+    let Some(best) = best else { return String::new() };
+    let (change, noise) = (speed.write / best.write - 1.0, margin(speed, best));
+    if t.label.starts_with(BITES) {
+        return if t.kept { "reads faster: KEPT" } else if change < -noise { "writes slower" } else { "reads no faster" }.into();
+    }
+    if t.label == ECHO {
+        return if t.kept { "edits faster: KEPT" } else { "no help" }.into();
+    }
+    match t.kept {
+        true => "faster: KEPT".into(),
+        false if t.busy.is_some() => "disturbed: dropped".into(),
+        false if change < -noise => "slower: dropped".into(),
+        // say what is known and what isn't, instead of calling it a loss
+        false => format!("{:+.0}% ±{:.0}%: can't tell", change * 100.0, noise * 100.0),
     }
 }
 
 fn average(a: &Speed, b: &Speed) -> Speed {
-    Speed {
-        write: (a.write + b.write) / 2.0,
-        read: (a.read + b.read) / 2.0,
-        vram_mib: a.vram_mib.max(b.vram_mib),
-        noise: a.noise.hypot(b.noise) / 2.0,
-        free_mib: a.free_mib.min(b.free_mib),
-    }
+    let mean = |f: fn(&Speed) -> f64| (f(a) + f(b)) / 2.0;
+    Speed { write: mean(|s| s.write), read: mean(|s| s.read), edit: mean(|s| s.edit), noise: a.noise.hypot(b.noise) / 2.0, ..a.clone() }
 }
 
 pub struct Forge {
@@ -198,18 +319,19 @@ pub struct Forge {
 }
 
 struct Job {
-    server: PathBuf,
+    engine: Engine,
     model: Model,
     rig: Rig,
     context: u64,
+    work: OnceLock<Work>, // how much to do in each test, decided once this PC's pace is known
     stop: AtomicBool,
     child: Mutex<Option<Child>>,
 }
 
 impl Forge {
-    pub fn start(server: PathBuf, model: Model, rig: Rig, context: u64) -> Forge {
+    pub fn start(engine: Engine, model: Model, rig: Rig, context: u64) -> Forge {
         let (tx, events) = channel();
-        let job = Arc::new(Job { server, model, rig, context, stop: AtomicBool::new(false), child: Mutex::new(None) });
+        let job = Arc::new(Job { engine, model, rig, context, work: OnceLock::new(), stop: AtomicBool::new(false), child: Mutex::new(None) });
         let worker = job.clone();
         let thread = thread::spawn(move || {
             let last = match worker.tune(&tx) {
@@ -238,6 +360,22 @@ impl Drop for Forge {
     }
 }
 
+/// How one test should go.
+struct Test<'a> {
+    args: &'a [String],
+    last: bool, // the last race: new questions, then the check of its answers
+}
+
+/// What came out of it.
+#[derive(Default)]
+struct Report {
+    speed: Option<Speed>,
+    why: Option<String>, // it couldn't run, or broke down during the check
+    busy: Option<String>,
+    quiz: Option<u32>,
+    answers: Vec<Timed>,
+}
+
 impl Job {
     fn kill(&self) {
         if let Some(mut child) = self.child.lock().unwrap().take() {
@@ -246,113 +384,130 @@ impl Job {
         }
     }
 
-    fn command(&self, args: &[String], port: u16) -> Vec<String> {
-        let mut c = vec![self.server.to_string_lossy().into_owned(), "-m".into(), self.model.path.to_string_lossy().into_owned()];
-        c.extend(["-c", &self.context.to_string(), "-np", "1", "--host", "127.0.0.1", "--port", &port.to_string()].map(String::from));
-        c.extend_from_slice(args);
-        c
-    }
-
     fn tune(&self, tx: &Sender<Event>) -> Result<Outcome, String> {
         let mut trials: Vec<Trial> = Vec::new();
-        let _ = tx.send(Event::Plan(plan_labels(&ideas(&self.model, &self.rig, false))));
-        let mut step = 0;
+        let _ = tx.send(Event::Plan(plan(&[], &ideas(&self.model, &self.rig, &self.engine, false))));
         let mut retries = 2;
-        let mut run = |args: &[String]| -> Result<Timed, String> {
-            step += 1;
+        let mut run = |step: usize, test: Test| -> Result<Report, String> {
             loop {
-                let _ = tx.send(Event::Step(step - 1));
-                let (result, busy) = self.measure(args, tx);
+                let _ = tx.send(Event::Step(step));
+                let result = self.measure(&test, tx);
                 if self.stop.load(Ordering::SeqCst) {
                     return Err("stopped".into());
                 }
                 // Something got in the way, so that time isn't fair. Don't keep trying: it may be there to stay.
-                if busy.is_some() && retries > 0 {
+                if result.busy.is_some() && retries > 0 {
                     retries -= 1;
                     continue;
                 }
-                return match result {
-                    Err(why) if step == 1 => Err(why),
-                    result => Ok(Timed { speed: result.ok(), busy }),
-                };
+                return Ok(result);
             }
         };
-        let mut record = |label: &str, args: &[String], timed: &Timed, kept: bool| {
-            let trial = Trial { label: label.into(), args: args.to_vec(), speed: timed.speed.clone(), kept, busy: timed.busy.clone() };
+        let record = |trials: &mut Vec<Trial>, label: &str, args: &[String], r: &Report, kept: bool| {
+            let trial = Trial {
+                label: label.into(),
+                args: args.to_vec(),
+                speed: r.speed.clone(),
+                kept,
+                busy: r.busy.clone(),
+                why: r.why.clone(),
+                quiz: r.quiz,
+                answers: r.answers.clone(),
+            };
             trials.push(trial.clone());
             let _ = tx.send(Event::Trial(trial));
         };
 
-        let mut stock = run(&[])?;
-        let first = stock.speed.clone().unwrap();
+        let mut stock = run(0, Test { args: &[], last: false })?;
+        let Some(first) = &stock.speed else { return Err(stock.why.unwrap_or_default()) };
         // When a model doesn't fit, llama.cpp fills the card up to about 1 GB and leaves the rest outside.
         let outside = self.model.size / 1024 / 1024 > first.vram_mib * 97 / 100;
-        let spills = self.rig.gpu.is_none() || (outside && first.free_mib < 2560);
-        let unsteady = |timed: &mut Timed| {
-            if let Some(s) = timed.speed.as_mut().filter(|_| spills) {
+        let spills = !self.rig.shared && (self.rig.gpu.is_none() || (outside && first.free_mib < 2560));
+        let unsteady = |r: &mut Report| {
+            if let Some(s) = r.speed.as_mut().filter(|_| spills) {
                 s.noise = s.noise.max(START_NOISE);
             }
         };
         unsteady(&mut stock);
-        record("stock settings", &[], &stock, false);
-        let first = stock.speed.unwrap();
-        let plan = ideas(&self.model, &self.rig, spills);
-        let _ = tx.send(Event::Plan(plan_labels(&plan)));
+        record(&mut trials, STOCK, &[], &stock, false);
+        let first = stock.speed.unwrap_or_default();
 
-        let (mut best, mut args, mut reads) = (first.clone(), Vec::new(), false);
-        for idea in &plan {
-            let trying = merge(&args, &idea.args);
-            let mut timed = run(&trying)?;
-            unsteady(&mut timed);
-            let reading = idea.kind == Kind::Batch;
-            let kept = timed.speed.as_ref().is_some_and(|s| wins(s, &best, reading));
-            record(&idea.label, &trying, &timed, kept);
+        let (mut best, mut args, mut gains) = (first.clone(), Vec::new(), Vec::new());
+        let mut todo = ideas(&self.model, &self.rig, &self.engine, spills);
+        while !todo.is_empty() {
+            let _ = tx.send(Event::Plan(plan(&trials, &todo)));
+            let idea = todo.remove(0);
+            let trying = idea.on(&args);
+            let mut result = run(trials.len(), Test { args: &trying, last: false })?;
+            unsteady(&mut result);
+            // a disturbed time proves nothing, so it can't win
+            let kept = result.busy.is_none() && result.speed.as_ref().is_some_and(|s| wins(s, &best, idea.kind));
+            record(&mut trials, &idea.label, &trying, &result, kept);
             if kept {
-                best = timed.speed.unwrap();
+                let edit = best.edit;
+                best = result.speed.unwrap_or_default();
+                if best.edit == 0.0 {
+                    best.edit = edit; // not timed again when nothing about it changed
+                }
                 args = trying;
-                reads |= reading;
+                gains.push(idea.kind);
+                if idea.kind == Kind::Cache {
+                    // it picks these by itself
+                    todo.retain(|i| ![Kind::Memory, Kind::Threads, Kind::Batch].contains(&i.kind));
+                }
             }
         }
 
-        // A gain has to hold on a fresh start of both, or it was luck.
-        let mut before = first.clone();
+        // A gain has to hold on a fresh start of both, with new questions, or it was luck.
+        let (mut before, mut after, mut note) = (first.clone(), first.clone(), None);
         if !args.is_empty() {
-            let mut old = run(&[])?;
+            let _ = tx.send(Event::Plan(plan(&trials, &[])));
+            let mut old = run(trials.len(), Test { args: &[], last: true })?;
             unsteady(&mut old);
-            record("stock settings, again", &[], &old, false);
-            let mut new = run(&args)?;
+            record(&mut trials, AGAIN, &[], &old, false);
+            let mut new = run(trials.len(), Test { args: &args, last: true })?;
             unsteady(&mut new);
             let mut holds = false;
-            if let (Some(old), Some(new)) = (&old.speed, &new.speed) {
-                before = average(&first, old);
-                best = average(&best, new);
-                holds = proven(new, old, reads) && proven(&best, &before, reads);
+            if let (Some(o), Some(n)) = (&old.speed, &new.speed) {
+                (before, after) = (o.clone(), n.clone());
+                holds = proven(n, o, &gains) && proven(&average(&best, n), &average(&first, o), &gains);
             }
-            record("the winner, again", &args, &new, holds);
+            if holds {
+                note = worse(old.quiz, new.quiz).or(new.why.clone());
+                holds = note.is_none();
+                new.why = note.clone();
+            }
+            record(&mut trials, WINNER, &args, &new, holds);
             if !holds {
-                best = before.clone();
+                after = before.clone();
                 args.clear();
             }
         }
-        let command = self.command(&args, 8080);
-        Ok(Outcome { context: self.context, before, after: best, args, trials, command })
+        if too_old_for(&self.model, &self.engine) {
+            note = Some("This model has a guesser, but your llama.cpp is too old to use it. Updating llama.cpp is probably your biggest win.".into());
+        }
+        let command = self.engine.line(&self.model.path, self.context, &args, CHAT_PORT);
+        Ok(Outcome { context: self.context, before, after, args, trials, command, note })
     }
 
     /// Start the server with these settings, time it, stop it. Also says who else used the card meanwhile.
-    fn measure(&self, args: &[String], tx: &Sender<Event>) -> (Result<Speed, String>, Option<String>) {
+    fn measure(&self, test: &Test, tx: &Sender<Event>) -> Report {
         let done = AtomicBool::new(false);
-        let (result, busy) = thread::scope(|scope| {
+        let mut result = Report::default();
+        thread::scope(|scope| {
             let watch = scope.spawn(|| self.watch_others(&done, tx));
-            let result = self.measure_inner(args, tx);
+            if let Err(why) = self.measure_inner(test, tx, &mut result) {
+                result.why = Some(why);
+            }
             done.store(true, Ordering::SeqCst);
-            (result, watch.join().unwrap_or(None))
+            result.busy = watch.join().unwrap_or(None);
         });
         self.kill();
-        if result.is_err() {
+        if result.why.is_some() {
             // the next test starts a new log, so keep this one for finding out what went wrong
             let _ = std::fs::rename(store::data_dir().join("llama-server.log"), store::data_dir().join("last-failure.log"));
         }
-        (result, busy)
+        result
     }
 
     /// Looks every second for other programs that work the card hard or grab a lot of its memory.
@@ -387,71 +542,136 @@ impl Job {
         busy
     }
 
-    fn measure_inner(&self, args: &[String], tx: &Sender<Event>) -> Result<Speed, String> {
-        let _ = tx.send(Event::Phase("Loading the model", 0.0));
+    fn measure_inner(&self, test: &Test, tx: &Sender<Event>, out: &mut Report) -> Result<(), String> {
+        let phase = |name, part| drop(tx.send(Event::Phase(name, part)));
+        phase("Loading the model", 0.0);
         let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
         let log_path = store::data_dir().join("llama-server.log");
         std::fs::create_dir_all(store::data_dir()).map_err(|e| e.to_string())?;
-        let line = self.command(args, port);
+        let used = |rig: &Rig| rig.gauges().and_then(|g| g.used_mib).unwrap_or(0);
+        let used_before = used(&self.rig);
         let pid = {
             let mut slot = self.child.lock().unwrap();
             if self.stop.load(Ordering::SeqCst) {
                 return Err("stopped".into());
             }
-            let child = spawn(&line, &log_path)?;
+            let child = spawn(&self.engine.line(&self.model.path, self.context, test.args, port), &self.engine.env, &log_path)?;
             let pid = child.id();
             *slot = Some(child);
             pid
         };
-
-        let deadline = Instant::now() + Duration::from_secs(900);
+        let begun = Instant::now();
         loop {
             thread::sleep(Duration::from_millis(250));
             let gone = match self.child.lock().unwrap().as_mut() {
                 Some(child) => child.try_wait().map_or(true, |s| s.is_some()),
                 None => true,
             };
-            if gone || Instant::now() > deadline {
+            if gone || begun.elapsed() > Duration::from_secs(900) {
                 return Err(why(&log_path));
             }
-            if healthy(port) {
+            if http::healthy(port) {
                 break;
             }
         }
-        let _ = tx.send(Event::Phase("Warming up", 0.3));
-        ask(port, PROSE, 16, 1, &mut |_| {})?;
-        let vram_mib = rig::vram_of(pid);
-        let free_mib = rig::gauges().map_or(0, |g| self.rig.vram_mib.saturating_sub(g.vram_used_mib));
+        let loading = begun.elapsed().as_secs_f32();
+        phase("Warming up", 0.2);
+        let question = |prompt, tokens, seed| Question { prompt, tokens, seed, temperature: 0.8, fill: true, remember: false };
+        let practice = format!("{}\n{}", exam::notes(exam::SMALL.notes), exam::STORY);
+        let t = http::ask(port, &question(&practice, 24, 1), &mut |_| {})?;
+        let work = *self.work.get_or_init(|| {
+            let pace = |work: Work| {
+                let reading = 2.0 * ROUNDS as f64 * t.read_ms * work.notes as f64 / exam::SMALL.notes as f64;
+                let writing = 2.0 * ROUNDS as f64 * t.write_ms * work.tokens as f64 / t.write_n;
+                loading + ((reading + writing) / 1000.0) as f32
+            };
+            // a slow PC gets shorter tests, or this would take all night
+            let work = if pace(exam::FULL) > 120.0 { exam::SMALL } else { exam::FULL };
+            let _ = tx.send(Event::Pace(pace(work)));
+            work
+        });
+        let now = used(&self.rig);
+        let vram_mib = rig::vram_of(pid).unwrap_or(now.saturating_sub(used_before));
+        let free_mib = self.rig.vram_mib.saturating_sub(now);
 
         // Each round writes a story and some code: guessers do better on one than the other.
-        let (mut rounds, mut read_tokens, mut read_ms) = (Vec::new(), 0.0, 0.0);
-        for round in 0..ROUNDS {
+        let jobs = [(exam::STORY, "Timing a story"), (exam::CODE, "Timing some code")];
+        let prompts = jobs.map(|(job, _)| http::as_chat(port, &format!("{}\n{job}", exam::notes(work.notes))));
+        let rounds = rounds(test.args);
+        let (mut each, mut read_tokens, mut read_ms) = (Vec::new(), 0.0, 0.0);
+        let end = if test.last { 0.6 } else { 0.95 };
+        for round in 0..rounds {
             let (mut tokens, mut ms) = (0.0, 0.0);
-            for (i, (prompt, name)) in [(PROSE, "Timing a story"), (CODE, "Timing some code")].into_iter().enumerate() {
-                let part = (round * 2 + i as u32) as f32 / (ROUNDS * 2) as f32;
-                let _ = tx.send(Event::Phase(name, 0.4 + 0.6 * part));
-                let t = ask(port, prompt, 200, 7 + round, &mut |speed| {
-                    let _ = tx.send(Event::Live(speed));
-                })?;
+            for (i, prompt) in prompts.iter().enumerate() {
+                phase(jobs[i].1, 0.25 + (end - 0.25) * (round * 2 + i as u32) as f32 / (rounds * 2) as f32);
+                let seed = round + if test.last { 107 } else { 7 };
+                // reading takes the same time every time, so later rounds may skip it
+                let again = round >= ROUNDS;
+                let t = http::ask(port, &Question { remember: again, ..question(prompt, work.tokens, seed) }, &mut |speed| drop(tx.send(Event::Live(speed))))?;
                 tokens += t.write_n;
                 ms += t.write_ms;
-                read_tokens += t.read_n;
-                read_ms += t.read_ms;
+                if !again {
+                    read_tokens += t.read_n;
+                    read_ms += t.read_ms;
+                }
+                out.answers.push(Timed { code: i == 1, tokens: t.write_n, ms: t.write_ms, guessed: t.guessed, right: t.right });
             }
-            rounds.push(tokens / ms * 1000.0);
+            each.push(tokens / ms * 1000.0);
         }
-        let (write, noise) = settle(&rounds);
-        let speed = Speed { write, read: read_tokens / read_ms * 1000.0, vram_mib, noise, free_mib };
-        if speed.write.is_finite() && speed.read.is_finite() { Ok(speed) } else { Err("the server sent no timings".into()) }
+        // only a guesser can make editing faster than writing something new
+        let mut edit = 0.0;
+        if test.args.is_empty() || test.args.iter().any(|a| a == "--spec-type") {
+            phase("Editing a program", end);
+            let t = http::ask(port, &Question { temperature: 0.0, fill: false, ..question(&exam::edit(), work.tokens * 2, 1) }, &mut |s| drop(tx.send(Event::Live(s))))?;
+            edit = t.write_n / t.write_ms * 1000.0;
+        }
+        let (write, noise) = settle(&each);
+        let speed = Speed { write, read: read_tokens / read_ms * 1000.0, edit, vram_mib, noise, free_mib };
+        if !(speed.write.is_finite() && speed.read.is_finite()) {
+            return Err("the server sent no timings".into());
+        }
+        out.speed = Some(speed);
+        if test.last {
+            self.check(port, work, &log_path, out, &phase)?;
+        }
+        Ok(())
+    }
+
+    /// Fast but wrong is worthless: a quiz with known answers, then one long answer to see if it stays up.
+    fn check(&self, port: u16, work: Work, log: &Path, out: &mut Report, phase: &dyn Fn(&'static str, f32)) -> Result<(), String> {
+        fn steady(prompt: &str, tokens: u32, fill: bool) -> Question<'_> {
+            Question { prompt, tokens, seed: 1, temperature: 0.0, fill, remember: true }
+        }
+        let mut right = 0;
+        for i in 0..exam::SHEETS {
+            phase("Checking its answers", 0.65 + 0.04 * i as f32);
+            let sheet = exam::sheet(i, work.notes);
+            let answer = http::ask(port, &steady(&sheet, 130, false), &mut |_| {}).map_err(|_| why(log))?;
+            right += exam::grade(i, work.notes, &answer.text);
+        }
+        out.quiz = Some(right);
+        phase("One long answer", 0.9);
+        let essay = http::as_chat(port, exam::STORY);
+        http::ask(port, &steady(&essay, work.essay, true), &mut |_| {}).map_err(|_| format!("It broke down during a long answer. {}", why(log)))?;
+        Ok(())
     }
 }
 
+/// Did the winner get clearly more wrong? One or two answers more or less is chance.
+fn worse(stock: Option<u32>, winner: Option<u32>) -> Option<String> {
+    let (stock, winner) = (stock?, winner?);
+    // when stock can't do the quiz either, it says nothing about the settings
+    let fair = stock * 5 >= exam::QUESTIONS * 4;
+    let text = format!("A faster setting turned up, but it got only {winner} of {} quiz questions right, and stock got {stock}. Fast and wrong is no use, so it's out.", exam::QUESTIONS);
+    (fair && winner + 3 <= stock).then_some(text)
+}
+
 /// Start a server, with its output in a log file.
-fn spawn(line: &[String], log: &Path) -> Result<Child, String> {
+fn spawn(line: &[String], env: &[(String, String)], log: &Path) -> Result<Child, String> {
     let start = || -> io::Result<Child> {
         let log = File::create(log)?;
         let mut command = Command::new(&line[0]);
-        command.args(&line[1..]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+        command.args(&line[1..]).envs(env.iter().cloned()).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
         let parent = std::process::id();
         // If DOOMFORGE dies, the kernel stops the server too. No model left hogging the card.
         unsafe {
@@ -481,16 +701,12 @@ pub const CHAT_PORT: u16 = 8080;
 
 impl Chat {
     /// Call from the main thread: the server lives as long as the thread that started it.
-    pub fn start(model: PathBuf, line: &[String]) -> Result<Chat, String> {
+    pub fn start(model: PathBuf, engine: &Engine, line: &[String]) -> Result<Chat, String> {
         if TcpListener::bind(("127.0.0.1", CHAT_PORT)).is_err() {
             return Err(format!("Something else is already using port {CHAT_PORT}, maybe another model. Close it first."));
         }
-        let child = spawn(line, &chat_log())?;
+        let child = spawn(line, &engine.env, &chat_log())?;
         Ok(Chat { model, ready: false, child, port: CHAT_PORT, checked: Instant::now() })
-    }
-
-    pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
     }
 
     /// True once, when the model has just become ready. An error means it stopped.
@@ -503,7 +719,7 @@ impl Chat {
             return Err(why(&chat_log()));
         }
         let was = self.ready;
-        self.ready = was || healthy(self.port);
+        self.ready = was || http::healthy(self.port);
         Ok(self.ready && !was)
     }
 }
@@ -519,18 +735,12 @@ fn chat_log() -> PathBuf {
     store::data_dir().join("chat-server.log")
 }
 
-const ROUNDS: u32 = 3;
 /// When a model doesn't fit, how much of it lands on the card changes a little with every start, and the speed with it.
 const START_NOISE: f64 = 0.028;
 /// Another program takes at least this much of the card's work, in percent: the times may be off.
 pub const BUSY_LOAD: f64 = 10.0;
 /// Or it takes this much more memory during a test.
 const BUSY_GRAB_MIB: u64 = 512;
-
-struct Timed {
-    speed: Option<Speed>, // None: it didn't start
-    busy: Option<String>,
-}
 
 /// The average of the rounds, and its standard error as a share of it.
 fn settle(rounds: &[f64]) -> (f64, f64) {
@@ -548,173 +758,96 @@ fn why(log: &Path) -> String {
     format!("llama-server stopped: {}", telling.or(lines.last()).unwrap_or(&"it said nothing"))
 }
 
-const PROSE: &str = "Write a long, detailed story that uses as many of these notes as possible.";
-const CODE: &str = "Write a complete Python program, with comments, that loads these notes and searches, sorts and summarizes them.";
-
-/// About 3,500 tokens of notes, so reading speed gets a fair test too.
-fn notes() -> String {
-    let a = ["amber", "quiet", "northern", "copper", "hollow", "early", "salted", "final"];
-    let b = ["ledger", "harbour", "engine", "orchard", "signal", "lantern", "bridge"];
-    (0..110)
-        .map(|i| {
-            let (day, shelf, item) = (i * 7 % 31 + 1, i * 13 % 97, i * 29 % 211);
-            format!("Note {i}: the {} {} was checked on day {day} and filed under shelf {shelf}, next to item {item}.\n", a[i % 8], b[i % 7])
-        })
-        .collect()
-}
-
-struct Timing {
-    write_n: f64,
-    write_ms: f64,
-    read_n: f64,
-    read_ms: f64,
-}
-
-fn connect(port: u16, wait: Duration) -> io::Result<TcpStream> {
-    let s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2))?;
-    s.set_read_timeout(Some(wait))?;
-    Ok(s)
-}
-
-fn healthy(port: u16) -> bool {
-    let check = || -> io::Result<bool> {
-        let mut s = connect(port, Duration::from_secs(2))?;
-        s.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
-        let mut line = String::new();
-        BufReader::new(s).read_line(&mut line)?;
-        Ok(line.contains(" 200 "))
-    };
-    check().unwrap_or(false)
-}
-
-/// One request, streamed so the screen can show the real speed while it runs.
-fn ask(port: u16, prompt: &str, tokens: u32, seed: u32, live: &mut dyn FnMut(f64)) -> Result<Timing, String> {
-    let body = json!({
-        "prompt": format!("{}\n{prompt}\n\n", notes()), "n_predict": tokens, "ignore_eos": true, "cache_prompt": false,
-        "temperature": 0.8, "seed": seed, "stream": true, "timings_per_token": true,
-    })
-    .to_string();
-    let send = || -> io::Result<BufReader<TcpStream>> {
-        let mut s = connect(port, Duration::from_secs(900))?;
-        write!(s, "POST /completion HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
-        Ok(BufReader::new(s))
-    };
-    let mut reply = send().map_err(|e| e.to_string())?;
-    let (mut status, mut chunked) = (String::new(), false);
-    reply.read_line(&mut status).map_err(|e| e.to_string())?;
-    loop {
-        let mut line = String::new();
-        if reply.read_line(&mut line).map_err(|e| e.to_string())? == 0 || line == "\r\n" {
-            break;
-        }
-        chunked |= line.to_lowercase().starts_with("transfer-encoding: chunked");
-    }
-    if !status.contains(" 200 ") {
-        return Err(format!("llama-server answered {}", status.trim()));
-    }
-    let lines: Box<dyn BufRead> = if chunked { Box::new(BufReader::new(Chunked { inner: reply, left: 0 })) } else { Box::new(reply) };
-    for line in lines.lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        let Some(data) = line.strip_prefix("data: ") else { continue };
-        let Ok(event) = serde_json::from_str::<Value>(data) else { continue };
-        let t = &event["timings"];
-        let n = |key: &str| t[key].as_f64().unwrap_or(0.0);
-        if event["stop"] == true {
-            return Ok(Timing { write_n: n("predicted_n"), write_ms: n("predicted_ms"), read_n: n("prompt_n"), read_ms: n("prompt_ms") });
-        }
-        if n("predicted_n") > 8.0 {
-            live(n("predicted_per_second"));
-        }
-    }
-    Err("llama-server stopped in the middle of an answer".into())
-}
-
-/// Undoes HTTP chunked transfer encoding.
-struct Chunked<R> {
-    inner: R,
-    left: usize,
-}
-
-impl<R: BufRead> Read for Chunked<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        while self.left == 0 {
-            let mut line = String::new();
-            if self.inner.read_line(&mut line)? == 0 {
-                return Ok(0);
-            }
-            let size = line.trim().split(';').next().unwrap_or("");
-            if size.is_empty() {
-                continue; // the line break after a chunk
-            }
-            self.left = usize::from_str_radix(size, 16).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-            if self.left == 0 {
-                return Ok(0);
-            }
-        }
-        let want = buf.len().min(self.left);
-        let n = self.inner.read(&mut buf[..want])?;
-        self.left -= n;
-        if n == 0 { Err(io::ErrorKind::UnexpectedEof.into()) } else { Ok(n) }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::knowing;
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
     }
     fn speed(write: f64, read: f64) -> Speed {
-        Speed { write, read, vram_mib: 0, noise: 0.0, free_mib: 0 }
+        Speed { write, read, ..Speed::default() }
     }
 
     #[test]
     fn later_settings_replace_earlier_ones() {
         assert_eq!(merge(&args("-t 8 -ub 1024"), &args("-ub 2048")), args("-t 8 -ub 2048"));
         assert_eq!(merge(&[], &args("-t 8")), args("-t 8"));
+        // one of these has no value
+        assert_eq!(merge(&args("--moe-cache-fit -lm mmap"), &args("-lm none -t 8")), args("--moe-cache-fit -lm none -t 8"));
+    }
+
+    #[test]
+    fn guessers_take_turns_but_echo_joins_in() {
+        let helper = idea(Kind::Helper, "", &["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"]);
+        let best = args("-ub 2048 --spec-type draft-dflash --spec-draft-n-max 7 -md /a.gguf");
+        assert_eq!(helper.on(&best), args("-ub 2048 --spec-type draft-mtp --spec-draft-n-max 3"));
+        let echo = idea(Kind::Echo, "", &["--spec-type", "ngram-mod"]);
+        assert_eq!(echo.on(&[]), args("--spec-type ngram-mod"));
+        assert!(echo.on(&best).contains(&"draft-dflash,ngram-mod".to_string()));
+        assert_eq!(rounds(&echo.on(&best)), 6);
+        assert_eq!(rounds(&echo.on(&[])), 2);
+    }
+
+    #[test]
+    fn only_what_the_engine_knows_is_tried() {
+        let new = knowing("--spec-type draft-mtp ngram-mod --spec-draft-n-max -ub -t -fitt --moe-cache-fit -lm");
+        let old = knowing("--spec-type ngram-mod -ub -t -fitt");
+        let model = Model { guessers: vec![Guesser::BuiltIn], experts: 8, ..Model::default() };
+        let rig = Rig { gpu: Some("card".into()), cores: 8, ..Rig::default() };
+        let labels = |engine, spills| ideas(&model, &rig, engine, spills).into_iter().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(labels(&new, false), ["bigger reading bites (2048)", "built-in guesser, 3 ahead", "built-in guesser, 2 ahead", "built-in guesser, 5 ahead", ECHO]);
+        assert_eq!(labels(&old, true), [PACK, "4 CPU workers", "6 CPU workers", "bigger reading bites (1024)", "bigger reading bites (2048)", ECHO]);
+        assert_eq!(labels(&new, true)[0], CACHE);
+        assert!(too_old_for(&model, &old) && !too_old_for(&model, &new));
     }
 
     #[test]
     fn small_gains_are_noise() {
-        assert!(!wins(&speed(102.0, 1.0), &speed(100.0, 1.0), false));
-        assert!(wins(&speed(104.0, 1.0), &speed(100.0, 1.0), false));
+        assert!(!wins(&speed(102.0, 1.0), &speed(100.0, 1.0), Kind::Helper));
+        assert!(wins(&speed(104.0, 1.0), &speed(100.0, 1.0), Kind::Helper));
         // a 12% gain means nothing when the times are 10% off
-        assert!(!wins(&Speed { noise: 0.10, ..speed(112.0, 1.0) }, &speed(100.0, 1.0), false));
+        assert!(!wins(&Speed { noise: 0.10, ..speed(112.0, 1.0) }, &speed(100.0, 1.0), Kind::Helper));
         // a lucky first time doesn't survive a rematch that shows nothing
         let shaky = |write| Speed { noise: START_NOISE, ..speed(write, 100.0) };
-        assert!(!wins(&shaky(146.7), &shaky(136.0), false));
-        assert!(!proven(&shaky(136.3), &shaky(136.6), false));
-        assert!(proven(&Speed { read: 250.0, ..shaky(136.3) }, &shaky(136.6), true));
+        assert!(!wins(&shaky(146.7), &shaky(136.0), Kind::Memory));
+        assert!(!proven(&shaky(136.3), &shaky(136.6), &[Kind::Memory]));
+        assert!(proven(&Speed { read: 250.0, ..shaky(136.3) }, &shaky(136.6), &[Kind::Batch]));
+        assert!(!proven(&Speed { read: 250.0, ..shaky(136.3) }, &shaky(136.6), &[Kind::Memory]));
         // faster reading doesn't count when it costs writing speed
-        assert!(wins(&speed(99.0, 120.0), &speed(100.0, 100.0), true));
-        assert!(!wins(&speed(90.0, 120.0), &speed(100.0, 100.0), true));
+        assert!(wins(&speed(99.0, 120.0), &speed(100.0, 100.0), Kind::Batch));
+        assert!(!wins(&speed(90.0, 120.0), &speed(100.0, 100.0), Kind::Batch));
+        let edits = |write, edit| Speed { edit, ..speed(write, 1.0) };
+        assert!(wins(&edits(100.0, 300.0), &edits(100.0, 100.0), Kind::Echo));
+        assert!(!wins(&edits(80.0, 300.0), &edits(100.0, 100.0), Kind::Echo));
+        assert!(!wins(&edits(100.0, 300.0), &edits(100.0, 0.0), Kind::Echo)); // nothing to compare with
         let (mean, off) = settle(&[90.0, 100.0, 110.0]);
         assert!((mean - 100.0).abs() < 1e-9 && (off - 0.0577).abs() < 1e-3);
     }
 
     #[test]
-    fn every_test_gets_a_reason() {
-        let t = |label: &str, write: f64, kept| Trial { label: label.into(), args: vec![], speed: Some(speed(write, 1.0)), kept, busy: None };
-        let skipped = Trial { speed: None, ..t("8 CPU workers", 0.0, false) };
-        let all = [
-            t("stock settings", 50.0, false),
-            t("built-in guesser", 80.0, true),
-            t("built-in guesser, bolder", 81.0, false),
-            t("bigger reading bites (1024)", 60.0, false),
-            t("bigger reading bites (2048)", 80.0, false),
-            skipped,
-            t("the winner, again", 80.0, true),
-        ];
-        let said: Vec<_> = (0..all.len()).map(|i| reason(i, &all)).collect();
-        assert_eq!(said, ["the one to beat", "faster: KEPT", "too close to call", "slower: dropped", "reads no faster", "didn't start: skipped", "won again: KEPT"]);
+    fn wrong_answers_cost_the_win() {
+        assert!(worse(Some(58), Some(55)).is_some());
+        assert!(worse(Some(58), Some(56)).is_none());
+        assert!(worse(Some(30), Some(10)).is_none()); // stock can't do it either
+        assert!(worse(None, Some(10)).is_none());
     }
 
     #[test]
-    fn chunked_replies_are_joined() {
-        let raw = b"5\r\nhello\r\n7;x=1\r\n, world\r\n0\r\n\r\n";
-        let mut out = String::new();
-        Chunked { inner: BufReader::with_capacity(3, &raw[..]), left: 0 }.read_to_string(&mut out).unwrap();
-        assert_eq!(out, "hello, world");
+    fn every_test_gets_a_reason() {
+        let t = |label: &str, write: f64, kept| Trial { label: label.into(), speed: Some(speed(write, 1.0)), kept, ..Trial::default() };
+        let all = [
+            t(STOCK, 50.0, false),
+            t("built-in guesser, 3 ahead", 80.0, true),
+            t("built-in guesser, 5 ahead", 81.0, false),
+            t("bigger reading bites (1024)", 60.0, false),
+            t("bigger reading bites (2048)", 80.0, false),
+            Trial { speed: None, ..t("8 CPU workers", 0.0, false) },
+            t(ECHO, 80.0, false),
+            t(WINNER, 80.0, true),
+        ];
+        let said: Vec<_> = (0..all.len()).map(|i| reason(i, &all)).collect();
+        assert_eq!(said, ["the one to beat", "faster: KEPT", "+1% ±3%: can't tell", "writes slower", "reads no faster", "couldn't run", "no help", "won again: KEPT"]);
     }
 }

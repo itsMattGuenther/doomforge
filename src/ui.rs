@@ -1,8 +1,8 @@
 //! The screens. Three steps (pick, tune, use) and two reference pages. Each shows what you're
 //! doing on the left, what it means in plain English on the right, and what to do next below.
 use crate::{
-    App, Run,
-    forge::{CHAT_PORT, Outcome, Trial, reason},
+    App, Run, apps,
+    forge::{Outcome, Step, Trial, reason},
     help::{self, Fit, gb, percent, words},
     theme::{Rgb, THEME, Theme, mix},
 };
@@ -21,7 +21,9 @@ pub const USE: usize = 2;
 pub const RIG: usize = 3;
 pub const WORDS: usize = 4;
 pub const VIEWS: usize = 5;
-pub const MIN: (u16, u16) = (100, 30);
+pub const MIN: (u16, u16) = (80, 24);
+/// Narrower than this, the explanations have no room next to the work.
+const WIDE: u16 = 100;
 
 fn rgb(c: Rgb) -> Color {
     Color::Rgb(c.0, c.1, c.2)
@@ -59,17 +61,25 @@ fn fill(buf: &mut Buffer, area: Rect, y: u16, c: Rgb) {
 
 /// Breaks plain text into lines.
 fn split(text: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    for word in text.split_whitespace() {
-        let line = lines.last_mut().unwrap();
-        if line.is_empty() {
+    let mut lines = Vec::new();
+    for part in text.lines() {
+        let mut line = String::new();
+        for word in part.split_whitespace() {
+            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
             line.push_str(word);
-        } else if line.chars().count() + 1 + word.chars().count() <= width {
-            line.push(' ');
-            line.push_str(word);
-        } else {
-            lines.push(word.into());
+            // a path can be longer than a whole line, and half a path is no use to anyone
+            while line.chars().count() > width.max(1) {
+                let rest = line.chars().skip(width.max(1)).collect();
+                lines.push(line.chars().take(width.max(1)).collect());
+                line = rest;
+            }
         }
+        lines.push(line);
     }
     lines
 }
@@ -82,15 +92,19 @@ fn para(buf: &mut Buffer, area: Rect, mut y: u16, text: &str, style: Style) -> u
     y
 }
 
-/// A piece of explanation. When space is short, the text with the lowest `keep` goes first,
-/// and below 5 its heading goes with it.
+/// A piece of explanation. When space is short, the text with the lowest `keep` goes first.
 struct Section {
     head: String,
     text: String,
     keep: u8,
+    alone: bool, // the heading stays when the text goes
 }
 fn section(head: impl Into<String>, text: impl Into<String>, keep: u8) -> Section {
-    Section { head: head.into(), text: text.into(), keep }
+    Section { head: head.into(), text: text.into(), keep, alone: false }
+}
+/// A section whose heading still says something when there's no room for the rest.
+fn fact(head: impl Into<String>, text: impl Into<String>, keep: u8) -> Section {
+    Section { alone: true, ..section(head, text, keep) }
 }
 fn sections(buf: &mut Buffer, t: &Theme, area: Rect, y: u16, mut all: Vec<Section>) {
     let height = |s: &Section| {
@@ -101,8 +115,7 @@ fn sections(buf: &mut Buffer, t: &Theme, area: Rect, y: u16, mut all: Vec<Sectio
     while y + all.iter().map(height).sum::<u16>() > area.height + 1 {
         let Some(least) = all.iter_mut().filter(|s| !s.text.is_empty()).min_by_key(|s| s.keep) else { break };
         least.text.clear();
-        // some headings still say something alone, the others go too
-        if least.keep < 5 {
+        if !least.alone {
             least.head.clear();
         }
     }
@@ -121,6 +134,9 @@ fn sections(buf: &mut Buffer, t: &Theme, area: Rect, y: u16, mut all: Vec<Sectio
 
 /// A box with a title. Returns the space inside. The one you're working in is `live`, the others step back.
 fn panel(buf: &mut Buffer, t: &Theme, area: Rect, title: &str, live: bool) -> Rect {
+    if area.width < 4 || area.height < 3 {
+        return Rect { width: 0, height: 0, ..area };
+    }
     let (edge, name) = if live { (t.border, t.title) } else { (mix(t.border, t.bg, 0.5), t.dim) };
     let block = Block::bordered().border_type(t.borders).border_style(ink(edge)).title(Span::styled(format!(" {title} "), bold(name)));
     let inner = block.inner(area);
@@ -173,8 +189,13 @@ fn words_a_second(buf: &mut Buffer, t: &Theme, area: Rect, x: u16, y: u16) -> u1
     put(buf, area, x + 1, y + 4, "a second", bold(t.text))
 }
 
-/// The left side is for the work, the right side for the explanation.
-fn sides(area: Rect) -> [Rect; 2] {
+/// The left side is for the work, the right side for the explanation. In a narrow window the
+/// explanation goes underneath, with this many rows.
+fn sides(area: Rect, below: u16) -> [Rect; 2] {
+    if area.width < WIDE - 2 {
+        let below = below.min(area.height);
+        return Layout::vertical([Constraint::Length(area.height - below), Constraint::Length(below)]).areas(area);
+    }
     let left = (area.width * 55 / 100).clamp(64, 110);
     Layout::horizontal([Constraint::Length(left), Constraint::Min(0)]).areas(area)
 }
@@ -184,7 +205,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let buf = frame.buffer_mut();
     buf.set_style(area, ink(t.text).bg(rgb(t.bg)));
     if area.width < MIN.0 || area.height < MIN.1 {
-        let text = format!("DOOMFORGE needs {}x{}. This window is {}x{}: make it bigger or the font smaller.", MIN.0, MIN.1, area.width, area.height);
+        let text = format!("DOOMFORGE needs {}x{}. This window is {}x{}: make it bigger or the font smaller. Q quits. Or run: doomforge --tune NAME", MIN.0, MIN.1, area.width, area.height);
         let low = Rect { y: area.height / 2, height: area.height - area.height / 2, ..area };
         para(buf, low, 0, &text, bold(t.title));
         return;
@@ -249,7 +270,10 @@ fn header(buf: &mut Buffer, app: &App, area: Rect, tall: bool) {
             x = put(buf, area, x + 1, y, "━━▶", if past { bold(t.accent) } else { ink(mix(t.dim, t.bg, 0.25)) }) + 1;
         }
     }
-    let mut x = area.width - 32;
+    if area.width < WIDE {
+        put(buf, area, area.width - 9, y, "4 PC  ? ", ink(t.dim));
+    }
+    let mut x = if area.width < WIDE { area.width } else { area.width - 32 };
     for (view, key, name) in [(RIG, "4", "My PC"), (WORDS, "?", "What is this?")] {
         x = if app.view == view { put(buf, area, x, y, &format!(" {key} {name} "), solid(t, t.accent)) } else { cap(buf, area, x, y, t, key, name) } + 2;
     }
@@ -265,17 +289,28 @@ fn cap(buf: &mut Buffer, area: Rect, x: u16, y: u16, t: &Theme, key: &str, what:
 fn footer(buf: &mut Buffer, app: &App, area: Rect) {
     let t = &THEME;
     put(buf, area, 0, 0, &"━".repeat(area.width as usize), ink(mix(t.border, t.bg, 0.4)));
+    let narrow = area.width < WIDE;
+    let room = match app.found.models.get(app.pick[PICK]) {
+        Some(m) if narrow => format!("remembers {} tokens", help::thousands(app.context_for(m) as f64)),
+        _ => "its memory".into(),
+    };
+    let (copy, other, keep) = if narrow { ("copy", "apps", "keep on") } else { ("copy command", "other apps", "keep available") };
     let mut keys = match app.view {
-        PICK => vec![("Enter", "tune it"), ("↑↓", "pick"), ("←→", "its memory")],
+        PICK => vec![("Enter", "tune it"), ("↑↓", "pick"), ("←→", room.as_str())],
         TUNE if app.run.is_some() => vec![("X", "stop")],
-        USE if app.chat.is_some() => vec![("Enter", "open the chat"), ("X", "stop it"), ("Y", "copy command")],
-        USE => vec![("Enter", "start it"), ("↑↓", "pick"), ("Y", "copy command")],
+        USE if app.mine().is_empty() => vec![],
+        USE if app.chat.is_some() => vec![("Enter", "chat"), ("X", "stop it"), ("Y", copy), ("A", other)],
+        USE => vec![("Enter", if app.kept { "chat" } else { "start it" }), ("↑↓", "pick"), ("Y", copy), ("A", other), ("K", if app.kept { "turn off" } else { keep })],
         RIG | WORDS => vec![("↑↓", "pick")],
         _ => vec![],
     };
     keys.extend([("M", "music"), ("+-", "volume"), ("Q", "quit")]);
-    if area.width < 108 {
-        keys.retain(|k| k.0 != "+-");
+    // the least useful ones go first when space is short
+    for extra in ["+-", "↑↓", "M"] {
+        let long: usize = keys.iter().map(|(key, what)| key.chars().count() + what.chars().count() + 5).sum();
+        if long + 18 > area.width as usize {
+            keys.retain(|k| k.0 != extra);
+        }
     }
     let mut x = 1;
     for (key, what) in keys {
@@ -310,11 +345,14 @@ fn next_step(app: &App) -> Advice {
     let mine = app.mine();
     if app.view == USE && !mine.is_empty() {
         let name = app.title_of(&mine[app.pick[USE].min(mine.len() - 1)].model);
+        if app.kept && app.run.is_none() {
+            return act(format!("Your tuned models are available to other apps at http://127.0.0.1:{}. Press A to see how, or ENTER to chat.", apps::PORT));
+        }
         return match &app.chat {
             Some(c) if c.model != mine[app.pick[USE].min(mine.len() - 1)].model => {
                 act(format!("{} is running. Press ENTER to stop it and start {name} instead.", app.title_of(&c.model)))
             }
-            Some(c) if c.ready => wait(format!("{name} is running. Chat with it at {} and press X here when you're done.", c.url())),
+            Some(c) if c.ready => wait(format!("{name} is running at http://127.0.0.1:{}. It stops when you press X or close DOOMFORGE. Press K to keep it available.", crate::forge::CHAT_PORT)),
             Some(_) => wait(format!("Starting {name}. Your browser opens by itself when it's ready.")),
             None if app.run.is_some() => wait("A model is being tuned. You can start this one when that's done.".into()),
             None => act(format!("Press ENTER to start {name} and chat with it in your browser.")),
@@ -329,22 +367,33 @@ fn next_step(app: &App) -> Advice {
             _ => format!("{} is being tuned. Press 2 to watch.", run.model.title),
         });
     }
-    if app.llama.is_none() {
+    if app.engine.is_none() {
         return act(match app.view {
             RIG => "Pick Engine with the arrow keys to see how to add the missing piece.".into(),
             _ => "One piece is missing: the engine that runs models. Press 4 and pick Engine to see how to add it.".into(),
         });
     }
-    if app.models.is_empty() {
-        return act("Get a model first: download a file that ends in .gguf, then start DOOMFORGE with --models and its folder.".into());
+    if app.found.models.is_empty() {
+        return act("Get a model first: a file that ends in .gguf. LM Studio is an easy way. DOOMFORGE finds it when you start it again.".into());
+    }
+    if let (Some(card), Some(engine)) = (&app.idle, &app.engine) {
+        return Advice { tag: "OOPS", text: help::idle_card(card, engine), mood: Mood::Trouble };
     }
     match app.view {
         PICK => {
-            let m = &app.models[app.pick[PICK].min(app.models.len() - 1)];
+            let m = &app.found.models[app.pick[PICK].min(app.found.models.len() - 1)];
             match Fit::guess(m, &app.rig, app.others_mib) {
+                _ if m.missing.is_some() => act(format!("{} isn't complete: {}. Download it again.", m.title, m.missing.as_deref().unwrap_or(""))),
                 Fit::TooBig => act(format!("{} is too big for this PC. Pick one marked ✓ or ~.", m.title)),
-                _ if app.saved_for(m).is_some() => act(format!("{} is already tuned. Press 3 to use it, or ENTER to tune it again.", m.title)),
-                _ => act(format!("Press ENTER to tune {}. It takes a few minutes and your card will get loud.", m.title)),
+                _ => match app.saved_for(m) {
+                    Some(s) if s.outcome.context != app.context_for(m) => act(format!(
+                        "{} was tuned with room for {} tokens, and you picked {}. Press ENTER to tune it again.",
+                        m.title, help::thousands(s.outcome.context as f64), help::thousands(app.context_for(m) as f64))),
+                    Some(s) if app.stale(s).is_some() => act(format!("{} was tuned before something changed. Press ENTER to tune it again, or 3 to use it as it is.", m.title)),
+                    Some(_) => act(format!("{} is already tuned. Press 3 to use it, or ENTER to tune it again.", m.title)),
+                    None if app.rig.gpu.is_some() => act(format!("Press ENTER to tune {}. About 5 minutes on a fast card, longer on a slow one. Your fans will get loud.", m.title)),
+                    None => act(format!("Press ENTER to tune {}. Without a graphics card this can take an hour. X stops it.", m.title)),
+                },
             }
         }
         _ => act("Press 1, pick a model and press ENTER to tune it.".into()),
@@ -393,20 +442,20 @@ fn pick_row(buf: &mut Buffer, t: &Theme, area: Rect, y: u16, text: &str, on: boo
 
 fn models(buf: &mut Buffer, app: &App, area: Rect) {
     let t = &THEME;
-    let [left, right] = sides(area);
-    let list = panel(buf, t, left, &format!("YOUR MODELS ({})", app.models.len()), true);
+    let [left, right] = sides(area, 8);
+    let list = panel(buf, t, left, &format!("YOUR MODELS ({})", app.found.models.len()), true);
     let info = panel(buf, t, right, "IN PLAIN ENGLISH", false);
-    if app.models.is_empty() {
-        para(buf, list, 0, "None found yet. LM Studio is an easy way to download one.", ink(t.text));
+    if app.found.models.is_empty() {
+        para(buf, list, 0, &help::no_models(&app.found), ink(t.text));
         return sections(buf, t, info, 0, vec![section("What's a model?", help::GLOSSARY[0].1, 9)]);
     }
-    let picked = app.pick[PICK].min(app.models.len() - 1);
+    let picked = app.pick[PICK].min(app.found.models.len() - 1);
     let end = list.width.saturating_sub(35);
     for (x, name) in [(2, "MODEL"), (end, "SIZE"), (end + 10, "ON YOUR CARD"), (end + 24, "SPEED")] {
         put(buf, list, x, 0, name, ink(t.title));
     }
-    for (row, i) in window(picked, list.height.saturating_sub(1) as usize, app.models.len()).enumerate() {
-        let (m, y, on) = (&app.models[i], row as u16 + 1, i == picked);
+    for (row, i) in window(picked, list.height.saturating_sub(1) as usize, app.found.models.len()).enumerate() {
+        let (m, y, on) = (&app.found.models[i], row as u16 + 1, i == picked);
         let room = end.saturating_sub(3) as usize;
         let mut name: String = m.title.chars().take(room).collect();
         if m.title.chars().count() > room {
@@ -417,14 +466,15 @@ fn models(buf: &mut Buffer, app: &App, area: Rect) {
         let style = |c: Rgb| if on { bold(c) } else { ink(c) };
         put(buf, list, end, y, &help::size(m.size), style(if on { t.title } else { t.text }));
         let fit = Fit::guess(m, &app.rig, app.others_mib);
-        put(buf, list, end + 10, y, fit.label(), style(fit_ink(t, fit)));
+        let fits = if m.missing.is_some() { "✗ incomplete" } else { fit.label() };
+        put(buf, list, end + 10, y, fits, style(if m.missing.is_some() { t.bad } else { fit_ink(t, fit) }));
         match app.saved_for(m) {
             Some(s) => put(buf, list, end + 24, y, &format!("{:.0} words/s", words(s.outcome.after.write)), bold(t.good)),
             None => put(buf, list, end + 24, y, "not tuned", ink(if on { t.dim } else { mix(t.dim, t.bg, 0.2) })),
         };
     }
 
-    let m = &app.models[picked];
+    let m = &app.found.models[picked];
     let fit = Fit::guess(m, &app.rig, app.others_mib);
     let mut y = para(buf, info, 0, &m.title, bold(t.title));
     if info.height > 18 {
@@ -433,7 +483,7 @@ fn models(buf: &mut Buffer, app: &App, area: Rect) {
     // how full the card would be, drawn instead of described
     let (need, all) = (help::need_mib(m), app.rig.vram_mib);
     if all > 0 {
-        put(buf, info, 0, y, "On your card", ink(t.dim));
+        put(buf, info, 0, y, "It needs", ink(t.dim));
         let short = if need > all { "won't all fit".into() } else { format!("~{:.1} of {}", need as f64 / 1024.0, gb(all)) };
         put_right(buf, info, y, &short, bold(fit_ink(t, fit)));
         put(buf, info, 0, y + 1, &meter(t, need as f64 / all as f64, info.width as usize), ink(fit_ink(t, fit)));
@@ -441,18 +491,24 @@ fn models(buf: &mut Buffer, app: &App, area: Rect) {
     }
     let context = app.context_for(m);
     let shrunk = if m.quant.is_empty() { "Shrunk by an unknown amount".into() } else { format!("Shrunk to {}", m.quant) };
+    let guesser = help::guesser(m, app.engine.as_ref());
     let all = vec![
-        section("", fit.plain(), 9),
-        section(shrunk, help::quant(&m.quant), 5),
-        section(format!("Remembers {} tokens  ←→", help::thousands(context as f64)), help::context(context), 6),
-        section(if m.speedup.is_some() { "Has a guesser" } else { "No guesser" }, help::speedup(&m.speedup), 7),
+        section("", match fit {
+            Fit::TooBig => fit.plain(),
+            _ if app.rig.shared => "It fits in the memory your graphics chip and processor share.",
+            _ if app.rig.gpu.is_none() => "It runs on your processor, because there's no graphics card your engine can use. It works, but slowly.",
+            _ => fit.plain(),
+        }, 9),
+        fact(shrunk, help::quant(&m.quant), 5),
+        fact(format!("Remembers {} tokens  ←→", help::thousands(context as f64)), help::context(context), 6),
+        fact(guesser.0, guesser.1, 7),
         section(if m.experts > 0 { "A team of experts" } else { "One big brain" }, help::experts(m.experts), 1),
     ];
     sections(buf, t, info, y, all);
 }
 
 /// Every test, why it was kept or dropped, and the ones still to come.
-fn scoreboard(buf: &mut Buffer, t: &Theme, area: Rect, trials: &[Trial], plan: &[String], now: Option<usize>) {
+fn scoreboard(buf: &mut Buffer, t: &Theme, area: Rect, trials: &[Trial], plan: &[Step], now: Option<usize>) {
     let bar = if area.width >= 90 { 20 } else { 0 };
     let label = if bar > 0 { 32 } else { 30 };
     let top = trials.iter().filter_map(|t| t.speed.as_ref()).map(|s| s.write).fold(1.0, f64::max);
@@ -462,7 +518,7 @@ fn scoreboard(buf: &mut Buffer, t: &Theme, area: Rect, trials: &[Trial], plan: &
         let Some(trial) = trials.get(i) else {
             let here = now == Some(i);
             let style = if here { bold(t.accent) } else { ink(mix(t.dim, t.bg, 0.25)) };
-            put(buf, area, 0, y, &format!("{} {}", if here { "▶" } else { "·" }, plan[i]), style);
+            put(buf, area, 0, y, &format!("{} {}", if here { "▶" } else { "·" }, plan[i].label), style);
             put(buf, area, label, y, if here { "racing now" } else { "waiting" }, style);
             continue;
         };
@@ -470,7 +526,7 @@ fn scoreboard(buf: &mut Buffer, t: &Theme, area: Rect, trials: &[Trial], plan: &
         let because = if trial.kept { bold(t.good) } else { ink(t.dim) };
         put(buf, area, 0, y, &format!("{} {}", if trial.kept { "■" } else { "□" }, trial.label), style);
         let Some(s) = &trial.speed else {
-            put(buf, area, label, y, reason(i, trials), because);
+            put(buf, area, label, y, &reason(i, trials), because);
             continue;
         };
         let mut x = label;
@@ -478,7 +534,7 @@ fn scoreboard(buf: &mut Buffer, t: &Theme, area: Rect, trials: &[Trial], plan: &
             x = put(buf, area, x, y, &meter(t, s.write / top, bar), ink(if trial.kept { t.accent } else { t.dim })) + 2;
         }
         x = put(buf, area, x, y, &format!("{:>3.0} words/s", words(s.write)), style) + 1 + (bar > 0) as u16;
-        put(buf, area, x, y, reason(i, trials), because);
+        put(buf, area, x, y, &reason(i, trials), because);
     }
 }
 
@@ -490,7 +546,7 @@ fn forge(buf: &mut Buffer, app: &App, area: Rect) {
         let all = vec![
             section("What happens here", "DOOMFORGE starts your model over and over with different speed settings and times each one.", 9),
             section("How it decides", DECIDES, 8),
-            section("What to expect", "It takes a few minutes. Your graphics card will work hard and get loud. You can stop at any time.", 7),
+            section("What to expect", "About 5 minutes on a fast graphics card, much longer without one. It tells you once it knows your PC's pace. Your card will get loud. You can stop at any time.", 7),
         ];
         return sections(buf, t, inside, 0, all);
     };
@@ -550,7 +606,7 @@ fn forge(buf: &mut Buffer, app: &App, area: Rect) {
     let secs = since.elapsed().as_secs();
     put(buf, r, 0, 7, &format!("test {} of {tests}   {}:{:02}", at + 1, secs / 60, secs % 60), bold(t.title));
 
-    let [board, info] = sides(rest);
+    let [board, info] = sides(rest, 0);
     let board = panel(buf, t, board, "SCOREBOARD", false);
     scoreboard(buf, t, board, trials, plan, Some(*at));
     let info = panel(buf, t, info, "IN PLAIN ENGLISH", false);
@@ -558,7 +614,7 @@ fn forge(buf: &mut Buffer, app: &App, area: Rect) {
     sections(buf, t, info, 0, all);
 }
 
-const DECIDES: &str = "A setting stays only if it's clearly faster than the best so far. At the end the winner races stock once more, in case it was luck.";
+const DECIDES: &str = "A setting stays only if it's clearly faster than the best so far. At the end the winner races stock once more with new questions, and takes a quiz to show that it still answers correctly.";
 
 fn results(buf: &mut Buffer, app: &App, area: Rect) {
     let t = &THEME;
@@ -568,6 +624,7 @@ fn results(buf: &mut Buffer, app: &App, area: Rect) {
         let inside = Rect { width: inside.width.min(90), ..inside };
         let all = vec![
             section("What happens here", "Once a model is tuned, you start it from this page and chat with it in your browser.", 9),
+            section("In your other apps", "It can also keep your tuned models available to the apps you already use, or write down the settings for Ollama and LM Studio.", 8),
             section("Who sees it", "Only you. What DOOMFORGE learns about your machine stays on your machine. Nothing is sent anywhere.", 8),
         ];
         return sections(buf, t, inside, 0, all);
@@ -577,7 +634,10 @@ fn results(buf: &mut Buffer, app: &App, area: Rect) {
     let o: &Outcome = &saved.outcome;
     let tests = o.trials.len() as u16 + 2;
     let spare = area.height.saturating_sub(10 + tests).clamp(3, 8);
-    let [list, race, rest] = Layout::vertical([Constraint::Length((mine.len() as u16 + 2).min(spare)), Constraint::Length(10), Constraint::Min(0)]).areas(area);
+    let short = area.height < 24;
+    let race = if app.guide { 0 } else if short { 3 } else { 10 }; // the explanations matter more than big numbers
+    let list = if short && mine.len() == 1 { 0 } else { (mine.len() as u16 + 2).min(spare) };
+    let [list, race, rest] = Layout::vertical([Constraint::Length(list), Constraint::Length(race), Constraint::Min(0)]).areas(area);
     let inside = panel(buf, t, list, &format!("TUNED ON THIS MACHINE ({} of {})", picked + 1, mine.len()), mine.len() > 1);
     for (y, i) in window(picked, inside.height as usize, mine.len()).enumerate() {
         pick_row(buf, t, inside, y as u16, &app.title_of(&mine[i].model), i == picked);
@@ -585,51 +645,82 @@ fn results(buf: &mut Buffer, app: &App, area: Rect) {
             put_right(buf, inside, y as u16, "running ", bold(t.good));
         }
     }
-    let inside = panel(buf, t, race, "BEFORE AND AFTER", true);
+    let title = if list.height == 0 { app.title_of(&saved.model) + ": BEFORE AND AFTER" } else { "BEFORE AND AFTER".into() };
+    let inside = panel(buf, t, race, &title, true);
     before_and_after(buf, t, inside, o);
 
-    let [tried, info] = sides(rest);
+    if app.guide {
+        let inside = panel(buf, t, rest, &format!("USE {} IN YOUR OTHER APPS", app.title_of(&saved.model)), true);
+        let all = apps::guide(saved, (!app.kept).then_some("press K")).into_iter().zip([9, 8, 7, 6]);
+        return sections(buf, t, inside, 0, all.map(|((app, what), keep)| section(app, what, keep)).collect());
+    }
+    let [tried, info] = sides(rest, rest.height);
     let tried = panel(buf, t, tried, "EVERYTHING IT TRIED", false);
     scoreboard(buf, t, tried, &o.trials, &[], None);
     let info = panel(buf, t, info, "IN PLAIN ENGLISH", false);
-    let found = o.args.chunks(2).filter(|p| p.len() == 2).map(|p| help::setting(&p[0], &p[1])).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
-    let mut all = vec![section("", help::verdict(o), 7)];
-    if !found.is_empty() {
-        all.push(section("What made it faster", found, 8));
-    }
-    if let Some(note) = help::disturbed(o) {
-        all.push(section("Something got in the way", note, 9));
-    }
-    all.push(section("To use it later", format!("Y copies a command that starts it without DOOMFORGE. The chat is then at 127.0.0.1:{CHAT_PORT}."), 4));
+    let mut all = vec![section("", help::verdict(o), 10)];
+    let mut say = |head: &str, text: Option<String>, keep: u8| all.extend(text.filter(|t| !t.is_empty()).map(|t| section(head, t, keep)));
+    say("Not settled", help::unsettled(o), 9);
+    say("Good to know", o.note.clone(), 9);
+    say("Something got in the way", help::disturbed(o), 9);
+    say("Out of date", app.stale(saved), 9);
+    say("What made it faster", Some(help::found(o)), 8);
+    say("Does it still answer correctly?", help::quiz(o), 7);
+    say("Not always the same", help::range(o), 3);
+    say("Its memory", Some(help::room(o.context, app.model_at(&saved.model).map(|m| m.max_context))), 4);
+    say("Pictures", app.model_at(&saved.model).and_then(|m| m.eyes.as_ref()).map(|_| "This model can look at pictures with an extra file. DOOMFORGE leaves that out, because it takes graphics memory.".into()), 1);
     sections(buf, t, info, 0, all);
+}
+
+/// The result in a few words, and what it means.
+fn headline(o: &Outcome) -> (String, &'static str) {
+    if o.args.is_empty() {
+        let title = if o.unknown() > 0 { "NOT SETTLED" } else { "STOCK WINS" };
+        let text = match (o.unknown(), o.trials.iter().any(|t| t.kept)) {
+            (1.., _) => "Some tests couldn't run at all.",
+            (_, true) => "One setting looked faster, but didn't pass the last race.",
+            _ => "Nothing it tried was clearly faster.",
+        };
+        return (title.into(), text);
+    }
+    let title = match (percent(o.after.write, o.before.write), percent(o.after.read, o.before.read)) {
+        (writes @ 3.0.., _) => format!("{writes:.0}% FASTER"),
+        (_, reads @ 10.0..) => format!("READS {reads:.0}% FASTER"),
+        _ => format!("EDITS {:.1}x AS FAST", o.after.edit / o.before.edit.max(0.1)),
+    };
+    (title, "Won twice, so it wasn't luck.")
 }
 
 fn before_and_after(buf: &mut Buffer, t: &Theme, area: Rect, o: &Outcome) {
     let (b, a) = (&o.before, &o.after);
+    let (title, text) = headline(o);
+    if area.height < 8 {
+        let old = if o.args.is_empty() { String::new() } else { format!("{:.0} ━━▶ ", words(b.write)) };
+        let x = put(buf, area, 0, 0, &format!("Writes {old}{:.0} words a second", words(a.write)), ink(t.text));
+        put(buf, area, x + 3, 0, &title, bold(t.good));
+        return;
+    }
     let (writes, reads) = (percent(a.write, b.write), percent(a.read, b.read));
-    let same = |p: f64| p.abs() < 5.0;
     let x;
-    let (title, text);
     if o.args.is_empty() {
         put(buf, area, 0, 0, "WRITING ANSWERS", ink(t.dim));
         x = huge(buf, area, 0, 1, words(a.write), t.hot, t.border);
-        title = "STOCK WINS".to_string();
-        text = if o.trials.iter().any(|t| t.kept) { "One setting looked faster, but lost the rematch." } else { "Nothing it tried was clearly faster." };
         put(buf, area, 0, 7, &format!("Reading your messages: {} words a second.", help::thousands(words(a.read))), ink(t.dim));
     } else {
         // show the speed that improved, if its long numbers fit
-        let reading = writes < 3.0 && area.width >= 114;
+        let reading = writes < 3.0 && reads >= 10.0 && area.width >= 114;
         let (write, read) = (("Writing answers", b.write, a.write, writes), ("Reading your messages", b.read, a.read, reads));
         let (main, other) = if reading { (read, write) } else { (write, read) };
         put(buf, area, 0, 0, &format!("{}: BEFORE", main.0.to_uppercase()), ink(t.dim));
-        let old = huge(buf, area, 0, 1, words(main.1), t.dim, mix(t.dim, t.bg, 0.6)).max(20);
+        let old = huge(buf, area, 0, 1, words(main.1), t.dim, mix(t.dim, t.bg, 0.6)).max(26);
         put(buf, area, old + 2, 3, "━━━━▶", bold(t.accent));
         put(buf, area, old + 9, 0, "AFTER", ink(t.dim));
         x = huge(buf, area, old + 9, 1, words(main.2), t.hot, t.border);
-        title = if writes >= 3.0 { format!("{writes:.0}% FASTER") } else { format!("READS {reads:.0}% FASTER") };
-        text = "Won twice, so it wasn't luck.";
-        let change = if same(other.3) { "About the same.".into() } else { format!("{:.0}% {}.", other.3.abs(), if other.3 > 0.0 { "faster" } else { "slower" }) };
-        let line = format!("{}: {} words a second before, {} after. {change}", other.0, help::thousands(words(other.1)), help::thousands(words(other.2)));
+        let line = if other.3.abs() < 5.0 {
+            format!("{}: about the same, {} words a second.", other.0, help::thousands(words(other.2)))
+        } else {
+            format!("{}: {} words a second before, {} now.", other.0, help::thousands(words(other.1)), help::thousands(words(other.2)))
+        };
         put(buf, area, 0, 7, &line, ink(t.dim));
     }
     let x = words_a_second(buf, t, area, x, 1) + 4;
@@ -643,7 +734,7 @@ fn before_and_after(buf: &mut Buffer, t: &Theme, area: Rect, o: &Outcome) {
 
 fn rig(buf: &mut Buffer, app: &App, area: Rect) {
     let t = &THEME;
-    let rows = help::rig_rows(&app.rig, app.llama.as_ref().map(|p| p.to_string_lossy()).as_deref());
+    let rows = help::rig_rows(&app.rig, app.engine.as_ref(), &app.found, &app.running);
     let [top, low] = Layout::vertical([Constraint::Length(rows.len() as u16 + 2), Constraint::Min(6)]).areas(area);
     let list = panel(buf, t, top, "WHAT YOU'RE WORKING WITH", true);
     let picked = app.pick[RIG].min(rows.len() - 1);
@@ -651,16 +742,18 @@ fn rig(buf: &mut Buffer, app: &App, area: Rect) {
         pick_row(buf, t, list, i as u16, name, i == picked);
         put(buf, list, 20, i as u16, value, if i == picked { bold(t.good) } else { ink(t.text) });
     }
-    let [left, right] = sides(low);
+    let [left, right] = sides(low, low.height);
     let dash = panel(buf, t, left, "RIGHT NOW", false);
     match app.gauges {
         Some(g) => {
-            let bar = dash.width.saturating_sub(43) as usize;
+            let bar = dash.width.saturating_sub(47) as usize;
+            // not every card reports everything
+            let row = |name, value: Option<f64>, full: f64, text: &dyn Fn(f64) -> String| (name, value.unwrap_or(0.0) / full, value.map_or("not reported".into(), text));
             let rows = [
-                ("Graphics memory in use", g.vram_used_mib as f64 / app.rig.vram_mib.max(1) as f64, format!("{} of {}", gb(g.vram_used_mib), gb(app.rig.vram_mib))),
-                ("How hard the card works", g.load / 100.0, format!("{:.0}%", g.load)),
-                ("Temperature", g.temp_c / 100.0, format!("{:.0} °C", g.temp_c)),
-                ("Power", g.watts / 600.0, format!("{:.0} watts", g.watts)),
+                row("Graphics memory in use", g.used_mib.map(|m| m as f64), app.rig.vram_mib.max(1) as f64, &|m| format!("{} of {}", gb(m as u64), gb(app.rig.vram_mib))),
+                row("How hard the card works", g.load, 100.0, &|n| format!("{n:.0}%")),
+                row("Temperature", g.temp_c, 100.0, &|n| format!("{n:.0} °C")),
+                row("Power", g.watts, 600.0, &|n| format!("{n:.0} watts")),
             ];
             for (i, (name, part, value)) in rows.iter().enumerate() {
                 let y = i as u16 * if dash.height >= 8 { 2 } else { 1 };
@@ -670,7 +763,7 @@ fn rig(buf: &mut Buffer, app: &App, area: Rect) {
             }
         }
         None => {
-            para(buf, dash, 0, "No live readings: they need an NVIDIA card and its driver.", ink(t.dim));
+            para(buf, dash, 0, "No live readings from this graphics card.", ink(t.dim));
         }
     }
     let info = panel(buf, t, right, "IN PLAIN ENGLISH", false);

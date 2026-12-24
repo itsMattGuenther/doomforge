@@ -1,0 +1,47 @@
+# Ready-made downloads. A tag like v0.2.0 publishes them. On the next branch they're only built, to see that it works.
+name: release
+on:
+  push:
+    tags: ["v*"]
+    branches: [next]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, name: x64, target: x86_64 }
+          - { runner: ubuntu-22.04-arm, name: arm64, target: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: rustup target add ${{ matrix.target }}-unknown-linux-musl
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      # without sound it needs nothing from the system at all, so it runs on any Linux
+      - run: cargo build --release --locked --no-default-features --target ${{ matrix.target }}-unknown-linux-musl
+      - run: |
+          mkdir out
+          cp target/release/doomforge out/doomforge-linux-${{ matrix.name }}
+          cp target/${{ matrix.target }}-unknown-linux-musl/release/doomforge out/doomforge-linux-${{ matrix.name }}-silent
+          for file in out/*; do "$file" --version; file "$file"; done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: out
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: sha256sum doomforge-* | tee SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "DOOMFORGE ${GITHUB_REF_NAME#v}" --generate-notes doomforge-* SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}

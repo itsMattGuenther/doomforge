@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""A stand-in for llama-server, so whole tuning runs can be tested without a model or a graphics card.
+
+It answers at once and only claims to have taken time. FAKE holds the ways it misbehaves:
+old (knows no guessers), nocard (sees no graphics card), wrong (bad answers with a guesser),
+breaks (dies in a long answer with a guesser), even (nothing is faster than stock), dead (never starts)
+"""
+import json, os, re, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+fake, args = os.environ.get("FAKE", "").split(), sys.argv[1:]
+kinds = "none,ngram-simple,ngram-mod" + ("" if "old" in fake else ",draft-eagle3,draft-mtp,draft-dflash")
+if "--help" in args:
+    new = "" if "old" in fake else "--spec-draft-n-max N\n--moe-cache-fit\n--cors-origins ORIGINS\n--models-preset PATH\n"
+    sys.exit(print(f"-c, --ctx-size N\n-ub, --ubatch-size N\n-t, --threads N\n-md, --model-draft F\n-lm, --load-mode MODE\n-fitt, --fit-target M\n{new}--spec-type [{kinds}]"))
+if "--version" in args:
+    sys.exit(print("version: 8681 (abc)" if "old" in fake else "version: 1.2.0-dev (build 13548, commit abc)", file=sys.stderr))
+if "--list-devices" in args:
+    sys.exit(print("Available devices:\n  " + ("(none)" if "nocard" in fake else "CUDA0: NVIDIA Test Card (24109 MiB, 22000 MiB free)")))
+
+def value(flag, other=""):
+    return args[args.index(flag) + 1] if flag in args else other
+
+spec = value("--spec-type")
+if "dead" in fake or any(k not in kinds.split(",") for k in spec.split(",") if k):
+    sys.exit(f"error: invalid argument: {spec or 'dead'}")
+guesses, gain = "draft-" in spec, "even" not in fake
+write = 50 * (1.6 if guesses and gain else 1) * (1.4 if "--moe-cache-fit" in args and gain else 1)
+read = 1500 * (2 if value("-ub") == "2048" and "spills" in fake and gain else 1)
+
+
+class Server(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def reply(self, data, kind="application/json"):
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self.reply(b'{"status":"ok"}')
+
+    def do_POST(self):
+        q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/apply-template":
+            return self.reply(json.dumps({"prompt": "<user>" + q["messages"][0]["content"] + "<model>"}).encode())
+        prompt, n = q["prompt"], q["n_predict"]
+        if "breaks" in fake and guesses and n >= 1000:
+            os._exit(1)
+        speed, text = write, "word " * n
+        if "renamed to `summary`" in prompt:
+            speed, n = write * (5 if "ngram-mod" in spec and gain else 1), n // 2
+        if quiz := re.search(r"Notes ([\d, ]+), in this order", prompt):
+            off = 1 if "wrong" in fake and guesses else 0
+            shelves = [(note, int(note) * 13 % 97 + off) for note in quiz[1].split(", ")]
+            text = f" {shelves[0][1]}\n" + "".join(f"Note {a}: shelf {b}\n" for a, b in shelves[1:])
+        speed *= 1 + (q["seed"] % 3 - 1) * (0.05 if guesses else 0.001)
+        times = {"predicted_n": n, "predicted_ms": n / speed * 1000, "predicted_per_second": speed, "prompt_n": len(prompt) // 4, "prompt_ms": len(prompt) / 4 / read * 1000, "draft_n": n if guesses else 0, "draft_n_accepted": n // 2 if guesses else 0}
+        events = [{"content": text, "stop": False, "timings": times}, {"content": "", "stop": True, "timings": times}]
+        self.reply("".join(f"data: {json.dumps(e)}\n\n" for e in events).encode(), "text/event-stream")
+
+
+HTTPServer(("127.0.0.1", int(value("--port"))), Server).serve_forever()

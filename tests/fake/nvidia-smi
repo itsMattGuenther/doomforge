@@ -1,0 +1,11 @@
+#!/bin/sh
+# A stand-in for NVIDIA's tool. SMI is the card: normal, spark (shares its memory), full (a big model on it) or none.
+[ "$SMI" = none ] && exit 1
+case "$SMI" in spark) total='[N/A]' used='[N/A]' name='NVIDIA GB10';; full) total=24564 used=23500 name='NVIDIA Test Card';; *) total=24564 used=900 name='NVIDIA Test Card';; esac
+case "$1" in
+  --query-gpu=name) echo "$name";;
+  --query-gpu=name,memory.total) echo "$name, $total";;
+  --query-gpu=memory.used,*) echo "$used, 40, 60.5, 3";;
+  --query-gpu=clocks*) echo "2000, 3000";;
+  pmon) echo '# gpu pid type sm mem fb command';;
+esac
