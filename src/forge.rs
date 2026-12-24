@@ -2,8 +2,8 @@
 //! model reads and writes, and keeps a setting only when the gain is bigger than the noise and
 //! shows up again on a fresh start.
 //!
-//! It only touches speed settings. Sampling, context size and the model file stay as they are,
-//! so the model doesn't get dumber.
+//! It only touches speed settings, never how the model picks its words. The exact wording can still
+//! differ: llama.cpp rounds a little differently when it works in bigger groups.
 use crate::{
     gguf::{Model, Speedup},
     rig::{self, Rig},

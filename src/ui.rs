@@ -554,7 +554,7 @@ fn forge(buf: &mut Buffer, app: &App, area: Rect) {
     let board = panel(buf, t, board, "SCOREBOARD", false);
     scoreboard(buf, t, board, trials, plan, Some(*at));
     let info = panel(buf, t, info, "IN PLAIN ENGLISH", false);
-    let all = vec![section(label, help::step(label), 9), section("How it decides", DECIDES, 4), section("", "What the model says doesn't change. Only the speed does.", 3)];
+    let all = vec![section(label, help::step(label), 9), section("How it decides", DECIDES, 4), section("Is it still the same model?", help::SAME, 3)];
     sections(buf, t, info, 0, all);
 }
 

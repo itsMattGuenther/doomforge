@@ -189,7 +189,7 @@ pub fn verdict(o: &Outcome) -> String {
     } else if read < -5.0 {
         out += &format!(" It reads your messages {:.0}% slower, a price worth paying for the faster answers.", -read);
     }
-    out + " People read about 4 words a second. The answers come from the same model with the same settings for how it talks, just sooner."
+    out + " People read about 4 words a second. It's the same model with the same settings for how it picks words. The exact wording can differ a little."
 }
 
 /// Which programs got in the way of the final numbers.
@@ -202,6 +202,9 @@ pub fn disturbed(o: &Outcome) -> Option<String> {
     (!busy.is_empty()).then(|| format!("{} also used your graphics card during {tests}. For exact numbers, close it and tune again.", names.join(" and ")))
 }
 
+/// What tuning does to the answers. Careful: llama.cpp doesn't promise the same wording, so neither do we.
+pub const SAME: &str = "Yes. Every word is still the big model's own pick. The wording can differ a little, because working in bigger groups rounds its numbers differently.";
+
 pub const GLOSSARY: &[(&str, &str)] = &[
     ("Model", "The AI itself: one big file full of numbers. It learned from huge amounts of text, and it uses those numbers to work out which word should come next. \"Local\" means the file is on your computer and nothing you type leaves it."),
     ("Token", "The chunk of text a model works in. Usually a short word or a piece of a long one. 100 tokens is about 75 words. Every speed and size in AI is counted in tokens."),
@@ -211,14 +214,14 @@ pub const GLOSSARY: &[(&str, &str)] = &[
     ("Quantization (Q4, Q8...)", "Shrinking a model by rounding its numbers, like saving a photo as a smaller JPEG. Q8 is nearly perfect, Q4 is the popular middle, below Q3 it gets noticeably dumber."),
     ("GGUF", "The file type for models that run on llama.cpp. If you download a model for this, the file name ends in .gguf."),
     ("llama.cpp", "The free, open program that runs the model. Many apps, such as LM Studio and Ollama, are built on it. DOOMFORGE tunes it directly."),
-    ("Context", "The model's short-term memory: your whole conversation, plus any document you paste. When it's full, the oldest part has to go. A bigger one takes more graphics memory."),
+    ("Context", "The model's short-term memory: your whole conversation, plus any document you paste. When it's full, the answer stops: start a new chat, or give it more room. More room takes more graphics memory."),
     ("Prompt", "What you send the model. It has to read all of it before the first word of the answer. That's the \"reading\" speed here."),
-    ("Speculative decoding", "What DOOMFORGE calls a guesser. A small helper guesses several words ahead and the big model checks them together. Right guesses are nearly free. Wrong ones are thrown away, so quality stays the same. MTP and DFlash are kinds of guesser."),
+    ("Speculative decoding", "What DOOMFORGE calls a guesser. A small helper guesses several words ahead and the big model checks them together. Right guesses are nearly free. Wrong ones are thrown away, so every word is still the big model's own choice. The exact wording can differ. MTP and DFlash are kinds of guesser."),
     ("Mixture of experts (MoE)", "A model built as a team of specialists. Only a few of them work on each word, so a big one can still be fast, even partly in normal memory."),
     ("Spilling (offloading)", "When a model doesn't fit on the graphics card, the rest runs from normal memory. It works, but that part is slow and holds up everything else."),
-    ("Batch size (-ub)", "The size of the bites it reads your prompt in. Changes how fast it reads, not how fast it writes."),
+    ("Batch size (-ub)", "The size of the bites it reads your prompt in. Changes how fast it reads long messages. It can also change the wording of an answer a little."),
     ("Threads (-t)", "How many processor workers help out. Only matters when a model spills."),
-    ("Temperature", "How adventurous its word choices are. Low is predictable, high is wild. It changes what the model says and not how fast, so DOOMFORGE leaves it alone."),
+    ("Temperature", "How adventurous its word choices are. Low is predictable, high is wild. It changes what the model says, so DOOMFORGE leaves it alone. With a guesser on, higher also means fewer right guesses, so less speed-up."),
     ("Noise", "Two identical runs never take exactly the same time. DOOMFORGE measures that wobble and ignores any gain smaller than it."),
 ];
 

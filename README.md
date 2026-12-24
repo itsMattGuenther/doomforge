@@ -13,18 +13,21 @@ which gets heavier as the tuning goes on.
 
 ## What it found on one PC
 
-Measured with an RTX 4090. Each winner beat the stock settings twice, from a fresh start.
-Speeds are in words, at about 0.75 words per token.
+Measured with an RTX 4090. "Before" is plain llama.cpp with its default speed settings and room for
+16,384 tokens. The numbers are from the last race, after both got a fresh start. Speeds are in words, at about 0.75 words
+per token.
 
 | Model | Before | After | |
 |---|---|---|---|
-| Qwen3.8 27B (4-bit) | writes 38 words a second | **63** | 65% faster |
-| Muse Glimmer 1.5 30B (4-bit), with its guesser file | writes 40 words a second | **93** | 133% faster |
-| Nemotron Labs Cascade 3 30B (4-bit), too big for the card | reads 1,554 words a second | **3,804** | 145% faster, writing unchanged |
+| Qwen3.8 27B (4-bit) | writes 38 words a second | **63** | 64% faster |
+| Muse Glimmer 1.5 30B (4-bit), with its guesser file | writes 40 words a second | **92** | 130% faster |
+| Nemotron Labs Cascade 3 30B (4-bit), too big for the card | reads 1,561 words a second | **3,796** | 143% faster, same writing speed |
 
-You read about 4 words a second. The rest helps when a model thinks before it answers or writes code. Not every model
-gains this much, and when stock is fastest it tells you so. So far it has only been tested on this one PC, so results
-from other machines are very welcome.
+The first two gains come from switching on a guesser, a small helper that llama.cpp leaves off for files you load
+yourself. **If your model has no guesser and already fits on your card, expect little.** Faster reading only shows on
+long messages: for the third model it saves about a second on 2,600 words. When stock is fastest, DOOMFORGE tells you so.
+
+So far it has only been tested on this one PC, so results from other machines are very welcome.
 
 ## Run it
 
@@ -54,7 +57,9 @@ It remembers the folders, so next time `./run.sh` is enough. Then:
 - **Prompt batch size**, for faster reading
 - **CPU threads and how tightly to pack the graphics card**, only when a model doesn't fit on the card
 
-It only changes speed settings, never the ones that decide what the model says.
+It never touches the settings for how the model picks its words. With a guesser or a bigger batch every word is still the
+big model's own pick, but the exact wording can differ a little, because its numbers get rounded differently. DOOMFORGE
+doesn't check the answers yet, it only times them.
 
 If another program keeps the graphics card busy, the times wouldn't be fair. DOOMFORGE names the program and times that
 test again.

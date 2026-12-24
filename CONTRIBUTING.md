@@ -24,4 +24,4 @@ cargo test
 - **Respect the hardware.** It should stay small and idle quietly. A new dependency needs a good reason.
 - **Real numbers or nothing.** Everything on screen is measured. Estimates say they're estimates.
 - **Plain English.** If a word needs looking up, explain it or use another one.
-- **Speed only.** It never changes settings that affect what the model says.
+- **Speed only.** It never changes how the model picks its words, and it says so when a speed setting can change the wording.
