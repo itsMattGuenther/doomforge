@@ -21,11 +21,14 @@ per token.
 |---|---|---|---|
 | Qwen3.8 27B (4-bit) | writes 38 words a second | **63** | 64% faster |
 | Muse Glimmer 1.5 30B (4-bit), with its guesser file | writes 40 words a second | **92** | 130% faster |
-| Nemotron Labs Cascade 3 30B (4-bit), too big for the card | reads 1,561 words a second | **3,796** | 143% faster, same writing speed |
 
 The first two gains come from switching on a guesser, a small helper that llama.cpp leaves off for files you load
-yourself. **If your model has no guesser and already fits on your card, expect little.** Faster reading only shows on
-long messages: for the third model it saves about a second on 2,600 words. When stock is fastest, DOOMFORGE tells you so.
+yourself. **If your model has no guesser and already fits on your card, expect little.** When stock is
+fastest, DOOMFORGE tells you so.
+
+**December 24, 2026:** I since tested the next version on 21 models, and only 5 got noticeably faster.
+[See every result](https://github.com/itsMattGuenther/doomforge/blob/next/bench/results/rtx-4090.md). A third model that was
+listed here, Nemotron, is gone from the table, because its faster settings lost too many quiz answers in the new tests.
 
 So far it has only been tested on this one PC, so results from other machines are very welcome.
 
