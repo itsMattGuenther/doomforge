@@ -31,11 +31,12 @@ pub enum Guesser {
     File { path: PathBuf, kind: &'static str },
 }
 
-/// A guesser file that isn't here but could be downloaded.
+/// A known guesser that is not next to this model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Advice {
     pub file: &'static str,
     pub repo: &'static str,
+    pub local: Option<PathBuf>, // the same file already found elsewhere on this machine
     pub remix: bool, // it was made for the original, and this is somebody's changed version
 }
 
@@ -117,6 +118,18 @@ impl Source {
         Ok(String::from_utf8_lossy(&b).into_owned())
     }
 
+    /// The list of number blocks comes right after the facts: a name, the sizes, a type and a place for each.
+    fn has_block(&mut self, count: u64, wanted: &str) -> io::Result<bool> {
+        for _ in 0..count {
+            if self.text()?.contains(wanted) {
+                return Ok(true);
+            }
+            let sizes = u64::from(self.u32()?);
+            self.skip(sizes * 8 + 12)?;
+        }
+        Ok(false)
+    }
+
     fn value(&mut self, kind: u32, depth: u32) -> io::Result<Value> {
         Ok(match kind {
             4 | 5 => Value::Num(self.u32()? as u64),
@@ -162,6 +175,8 @@ fn width(kind: u32) -> u64 {
 
 /// Not a real fact in the file: how many blocks of numbers it has.
 const WEIGHTS: &str = "(weights)";
+/// Not a real fact either: whether the built-in guesser is really in there. Remixes often lose it and keep the label.
+const GUESSER: &str = "(guesser)";
 
 fn header(path: &Path) -> io::Result<Header> {
     let mut f = Source::open(path)?;
@@ -179,6 +194,11 @@ fn header(path: &Path) -> io::Result<Header> {
         let kind = f.u32()?;
         let value = f.value(kind, 0)?;
         out.insert(key, value);
+    }
+    if num(&out, &format!("{}.nextn_predict_layers", arch(&out))) > 0 {
+        // a model in parts may keep it in another part, so then the label has to do
+        let there = num(&out, "split.count") > 1 || f.has_block(weights, ".nextn.").unwrap_or(false);
+        out.insert(GUESSER.into(), Value::Num(there.into()));
     }
     Ok(out)
 }
@@ -290,7 +310,7 @@ fn helper(name: &str, h: &Header) -> Option<&'static str> {
 fn advice(title: &str, h: &Header) -> Option<Advice> {
     let names = [bare(&friendly(word(h, "general.name"))), bare(title)];
     let known = GUESSERS.iter().find(|g| names.iter().any(|n| n.contains(g.0)))?;
-    Some(Advice { file: known.1, repo: known.2, remix: !names.iter().any(|n| n.trim_end_matches("it").ends_with(known.0)) })
+    Some(Advice { file: known.1, repo: known.2, local: None, remix: !names.iter().any(|n| n.trim_end_matches("it").ends_with(known.0)) })
 }
 
 /// One model file's own facts. None when it isn't a model you can chat with.
@@ -311,7 +331,7 @@ fn model(path: &Path, name: &str, h: &Header) -> Option<Model> {
         max_context,
         layers: num(h, &format!("{a}.block_count")),
         experts: num(h, &format!("{a}.expert_count")),
-        guessers: if num(h, &format!("{a}.nextn_predict_layers")) > 0 { vec![Guesser::BuiltIn] } else { vec![] },
+        guessers: if num(h, GUESSER) > 0 { vec![Guesser::BuiltIn] } else { vec![] },
         advice: advice(&title, h),
         name: name.into(),
         title,
@@ -327,6 +347,7 @@ pub fn look(path: &Path) -> Option<Model> {
 /// Every model you can chat with in these folders. A single .gguf file works too.
 pub fn scan(places: &[PathBuf]) -> Found {
     let mut found = Found::default();
+    let mut helpers = HashMap::new();
     let mut seen = HashSet::new(); // the same file can be reached twice through links
     for place in places {
         let mut files = Vec::new();
@@ -338,13 +359,16 @@ pub fn scan(places: &[PathBuf]) -> Found {
         files.sort();
         files.retain(|p| seen.insert(fs::canonicalize(p).unwrap_or_else(|_| p.clone())) && !store::file_name(p).to_lowercase().contains("mmproj"));
         let before = found.models.len();
-        read_folder(&files, &mut found);
+        read_folder(&files, &mut found, &mut helpers);
         read_ollama(place, &mut seen, &mut found);
         found.looked.push((place.clone(), found.models.len() - before));
     }
     // two files of the same model: the junk is what tells them apart
     let titles: Vec<String> = found.models.iter().map(|m| m.title.clone()).collect();
     for m in &mut found.models {
+        if let Some(a) = &mut m.advice {
+            a.local = helpers.get(a.file).cloned();
+        }
         if titles.iter().filter(|t| **t == m.title).count() > 1 {
             m.title = m.name.clone();
         }
@@ -353,11 +377,16 @@ pub fn scan(places: &[PathBuf]) -> Found {
     found
 }
 
-fn read_folder(files: &[PathBuf], found: &mut Found) {
+fn read_folder(files: &[PathBuf], found: &mut Found, helpers: &mut HashMap<String, PathBuf>) {
     let mut headers = Vec::new();
     for path in files {
         match header(path) {
-            Ok(h) => headers.push((path, h)),
+            Ok(h) => {
+                if helper(&stem(path), &h).is_some() && num(&h, WEIGHTS) > 0 {
+                    helpers.entry(store::file_name(path)).or_insert_with(|| path.clone());
+                }
+                headers.push((path, h));
+            }
             Err(_) => found.broken.push(store::file_name(path)),
         }
     }
@@ -383,7 +412,17 @@ fn read_folder(files: &[PathBuf], found: &mut Found) {
             let Some(kind) = helper(&stem(p), h) else { continue };
             // next to the model, or in a folder of guessers next to it
             let near = p.parent() == Some(&home) || p.parent().and_then(Path::parent) == Some(&home);
-            if !near || !(alone || bare(&friendly(&stem(p))).contains(&bare(&m.title))) {
+            if !near {
+                continue;
+            }
+            // A known helper for a different model is a mismatch even in a folder with one model.
+            let filename = store::file_name(p);
+            let matches = if GUESSERS.iter().any(|g| g.1 == filename) {
+                m.advice.as_ref().is_some_and(|a| a.file == filename)
+            } else {
+                alone || bare(&friendly(&stem(p))).contains(&bare(&m.title))
+            };
+            if !matches {
                 continue;
             }
             // one of each kind is enough, and a lightly shrunk one is the best deal
@@ -477,7 +516,16 @@ mod tests {
         }
         out
     }
+    /// The start of a block of numbers, as it's listed after the facts.
+    fn block(name: &str) -> Vec<u8> {
+        [&(name.len() as u64).to_le_bytes()[..], name.as_bytes(), &1u32.to_le_bytes(), &[0; 20]].concat()
+    }
     fn llama(name: &str, guesser: u64) -> Vec<u8> {
+        let inside = if guesser > 0 { block("blk.40.nextn.eh_proj.weight") } else { vec![] };
+        [label(name, guesser), inside].concat()
+    }
+    /// Only says that it has a guesser.
+    fn label(name: &str, guesser: u64) -> Vec<u8> {
         file(&[
             ("general.architecture", Value::Text("llama".into())),
             ("general.name", Value::Text(name.into())),
@@ -578,6 +626,32 @@ mod tests {
         assert_eq!(advice("gpt").map(|a| (a.file, a.remix)), Some(("eagle3-gpt-oss-20b-Q8_0.gguf", true)));
         assert_eq!(advice("medgemma"), None); // built on Gemma, but not the model these files were made for
         assert_eq!(advice("Qwen"), None); // has one already
+    }
+
+    #[test]
+    fn a_guesser_that_was_stripped_out_is_not_offered() {
+        let dir = Folder::new("stripped");
+        dir.put("Whole.gguf", &llama("Whole", 1));
+        dir.put("Stripped.gguf", &[label("Stripped", 1), block("blk.39.attn_q.weight")].concat());
+        let found = dir.scan();
+        let has = |name: &str| !found.models.iter().find(|m| m.name == name).unwrap().guessers.is_empty();
+        assert!(has("Whole") && !has("Stripped"));
+    }
+
+    #[test]
+    fn a_known_helper_elsewhere_is_advice_not_an_automatic_match() {
+        let dir = Folder::new("local-helper");
+        dir.put("models/gpt-oss-20b-heretic.gguf", &llama("Gpt Oss 20b Heretic", 0));
+        dir.put("other/Alpha.gguf", &llama("Alpha", 0));
+        let eagle = file(&[("general.architecture", Value::Text("eagle3".into()))]);
+        let path = dir.put("other/eagle3-gpt-oss-20b-Q8_0.gguf", &eagle);
+        let found = scan(&[dir.0.join("models"), dir.0.join("other")]);
+        assert!(found.models.iter().all(|m| m.guessers.is_empty()));
+        let suggestion = found.models.iter().find_map(|m| m.advice.as_ref()).unwrap();
+        assert!(suggestion.remix);
+        assert_eq!(suggestion.local.as_ref(), Some(&path));
+        fs::write(path, b"damaged").unwrap();
+        assert!(dir.scan().models.iter().all(|m| m.advice.as_ref().is_none_or(|a| a.local.is_none())));
     }
 
     #[test]

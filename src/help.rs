@@ -175,11 +175,14 @@ pub fn guesser(m: &Model, engine: Option<&Engine>) -> (&'static str, String) {
         ([Guesser::BuiltIn, ..], _) => ("Has a guesser", format!("Yes, a small helper is built in. {what} And it's usually off by default.")),
         ([..], _) if !m.guessers.is_empty() => ("Has a guesser", format!("Yes, a small helper in its own file. {what}")),
         (_, Some(a)) => {
-            let remix = if a.remix { " It was made for the original of this model, so it may guess worse here. The stopwatch will tell." } else { "" };
-            let place = if m.ollama { "To try it, put this model and that file together in a folder outside Ollama" } else { "Put it next to the model's file" };
-            ("A guesser exists: get it!", format!("A small helper file could make this one write faster. Download {} from huggingface.co/{} for free. {place} and start DOOMFORGE again.{remix}", a.file, a.repo))
+            let remix = if a.remix { " Made for the original model. It may not work with this version." } else { "" };
+            let place = if m.ollama { "Try the two files together outside Ollama" } else { "Put a copy next to this model" };
+            match &a.local {
+                Some(path) => ("Guesser found elsewhere", format!("You already have {}.{remix} {place} and restart DOOMFORGE.", store::tidy(path))),
+                None => ("Guesser available", format!("Get {} from huggingface.co/{}.{remix} {place} and restart DOOMFORGE.", a.file, a.repo)),
+            }
         }
-        _ => ("No guesser", "None known for this model, so expect little if it already fits on your card. Editing text you paste may still get faster.".into()),
+        _ => ("No guesser", "None known for this model, so expect little if it already fits on your card. Copying out long text with a tiny change may still get faster.".into()),
     }
 }
 
@@ -187,7 +190,7 @@ pub fn guesser(m: &Model, engine: Option<&Engine>) -> (&'static str, String) {
 pub fn step(label: &str) -> &'static str {
     let is = |s: &str| label.starts_with(s);
     if is("stock settings, again") || is("the winner, again") {
-        "The proof round. Both get a fresh start and new questions. If the winner doesn't win again, it was luck. Then a quiz with known answers: if the winner gets more wrong than stock, it's out."
+        "The proof round. Both get a fresh start and new questions. If the winner doesn't win again, it was luck. Then a quiz with known answers: if it misses three more than stock, it's out."
     } else if is("stock settings") {
         "First, the speed you get without touching anything. Everything else has to beat this."
     } else if is("built-in guesser") || is("guesser file") {
@@ -195,7 +198,7 @@ pub fn step(label: &str) -> &'static str {
     } else if is("keep the busiest experts") {
         "This model is a team of experts and doesn't fit on your card. This keeps the experts that work the most on the card, and swaps the others in when needed."
     } else if is("reuse your own text") {
-        "When you ask for a small change to a text or a program, most of the answer is a copy of what you pasted. This trick copies those parts at high speed. It doesn't help with new text."
+        "When you ask for a small change to a text or a program, most of the answer is a copy of what you pasted. This trick copies those parts at high speed. The more you ask it to change, the less it helps, and it doesn't help with new text."
     } else if is("pack the") {
         "The engine leaves some graphics memory empty to be safe. This leaves less, so more of the model sits where it runs fast."
     } else if label.ends_with("CPU workers") {
@@ -264,11 +267,25 @@ fn reading_time(s: &Speed) -> f64 {
     2600.0 / words(s.read)
 }
 
-/// Some tests never ran, so "stock is fastest" would be a guess.
+/// Coverage gaps. Diagnostics from the last race and busy programs are shown separately.
 pub fn unsettled(o: &Outcome) -> Option<String> {
-    let first = o.trials.iter().find(|t| t.speed.is_none())?;
-    let why = first.why.as_deref().unwrap_or("it didn't say why");
-    Some(format!("{} of {} tests couldn't run, so this isn't settled. The first was \"{}\": {why}", o.unknown(), o.trials.len(), first.label))
+    let mut reasons = Vec::new();
+    if let Some(first) = o.unsupported.first() {
+        let count = match o.unsupported.len() {
+            1 => "one test".into(),
+            n => format!("{n} tests"),
+        };
+        let update = if o.note.is_some() { "" } else { " Update llama.cpp and tune again." };
+        reasons.push(format!("Your llama.cpp couldn't run {count}, including “{first}”.{update}"));
+    }
+    if let Some(first) = o.trials.iter().find(|t| t.speed.is_none()) {
+        let why = first.why.as_deref().unwrap_or("it didn't say why");
+        reasons.push(format!("“{}” couldn't run. {why}", first.label));
+    }
+    if o.trials.len() <= 1 && reasons.is_empty() {
+        reasons.push("There was no other setting to compare with stock.".into());
+    }
+    (!reasons.is_empty()).then(|| reasons.join(" "))
 }
 
 /// The result in seconds, because nobody feels a percentage.
@@ -276,10 +293,10 @@ pub fn verdict(o: &Outcome) -> String {
     let (b, a): (&Speed, &Speed) = (&o.before, &o.after);
     if o.args.is_empty() {
         let speed = format!("about {:.0} words a second. A 400-word answer takes {} seconds.", words(b.write), seconds(answer_time(b)));
-        return match unsettled(o) {
-            Some(_) => format!("Nothing that ran was faster than the stock settings: {speed}"),
-            None => format!("Of everything DOOMFORGE tried, nothing was clearly faster than the stock settings: {speed} Nothing to change, and now you know."),
-        };
+        if o.no_winner() {
+            return format!("No winner. Keeping the stock settings for now. Stock writes {speed}");
+        }
+        return format!("Nothing beat the stock settings twice. Stock writes {speed} Nothing to change, and now you know.");
     }
     let mut out = if percent(a.write, b.write) >= 3.0 {
         format!("A 400-word answer: {} seconds before, {} now.", seconds(answer_time(b)), seconds(answer_time(a)))
@@ -290,10 +307,10 @@ pub fn verdict(o: &Outcome) -> String {
     if read > 5.0 {
         out += &format!(" Reading a 9-page document: {} seconds before, {} now. Short messages feel the same.", seconds(reading_time(b)), seconds(reading_time(a)));
     } else if read < -5.0 {
-        out += &format!(" It reads long messages {:.0}% slower, a price worth paying for the faster answers.", -read);
+        out += &format!(" It reads long messages {:.0}% slower.", -read);
     }
     if b.edit > 0.0 && a.edit > b.edit * 1.3 {
-        out += &format!(" Making a small change to text you paste: {:.1} times as fast.", a.edit / b.edit);
+        out += &format!(" Copying out a page you pasted with one word changed: {:.1} times as fast. Bigger edits gain less, or nothing.", a.edit / b.edit);
     }
     out
 }
@@ -315,9 +332,9 @@ pub fn quiz(o: &Outcome) -> Option<String> {
     let (stock, winner) = o.quiz()?;
     let all = exam::QUESTIONS;
     Some(if stock * 5 < all * 4 {
-        format!("Stock got only {stock} of {all} right, so this quiz is too hard for this model and says nothing about the settings.")
+        format!("Stock got {stock} of {all} right and the challenger got {winner}. Stock struggled too, so the quiz gives limited evidence.")
     } else {
-        format!("Stock got {stock} of {all} right, tuned {winner}. This catches a broken setting, not a slightly worse one.")
+        format!("Stock got {stock} of {all} right and the challenger got {winner}. The quiz can miss small differences.")
     })
 }
 

@@ -31,7 +31,7 @@ impl Home {
             number("llama.expert_count", experts),
             number("llama.nextn_predict_layers", guesser),
         ];
-        file.write_all(&[&b"GGUF"[..], &3u32.to_le_bytes(), &1u64.to_le_bytes(), &(facts.len() as u64).to_le_bytes(), &facts.concat()].concat()).unwrap();
+        file.write_all(&[&b"GGUF"[..], &3u32.to_le_bytes(), &1u64.to_le_bytes(), &(facts.len() as u64).to_le_bytes(), &facts.concat(), &text("blk.31.nextn.eh_proj.weight"), &[0; 16]].concat()).unwrap();
         file.set_len(size).unwrap();
     }
 
@@ -94,6 +94,7 @@ fn fast_but_wrong_loses() {
     let r = Home::new("wrong").tune("wrong", "normal");
     assert_eq!(settings(&r), "");
     assert_eq!(tests(&r).last(), Some(&("the winner, again", "failed the check")));
+    assert_eq!(r["stock_was_fastest"], false);
     assert!(r["note"].as_str().unwrap().contains("only 0 of 60"), "{r:#}");
 }
 
@@ -106,16 +107,38 @@ fn a_winner_that_breaks_down_loses() {
 
 #[test]
 fn an_unfair_race_has_no_winner() {
-    let r = Home::new("taken").tune("slow", "taken");
+    let home = Home::new("taken");
+    let out = home.run("slow", "taken", &["--tune", "Test-Model", "--anyway"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("stock test"));
+    assert_eq!(home.json("", "normal", &["--results"]), serde_json::json!([]));
+}
+
+#[test]
+fn a_disturbed_rematch_does_not_award_stock_a_win() {
+    let r = Home::new("interrupt").tune("interrupt", "normal");
     assert_eq!(settings(&r), "");
-    assert!(tests(&r)[1..].iter().all(|t| t.1 == "disturbed: dropped"), "{r:#}");
+    assert_eq!(r["stock_was_fastest"], false);
+    assert_eq!(r["before"], r["tests"][0]["speed"]);
+    assert!(tests(&r).iter().rev().take(2).all(|t| t.1 == "disturbed: dropped"), "{r:#}");
     assert!(r["disturbed"].as_str().unwrap().contains("Another program also used your graphics card"));
+}
+
+#[test]
+fn a_missing_stock_quiz_blocks_the_win() {
+    let r = Home::new("stockquiz").tune("stockquiz", "normal");
+    assert_eq!(settings(&r), "");
+    assert_eq!(r["stock_was_fastest"], false);
+    assert_eq!(r["no_winner"], true);
+    assert_eq!(tests(&r).last().unwrap().1, "no fair comparison");
+    assert!(r["note"].as_str().unwrap().contains("Stock couldn't finish"), "{r:#}");
+    assert!(r["quiz"].is_null());
 }
 
 #[test]
 fn stock_can_win() {
     let r = Home::new("even").tune("even", "normal");
     assert_eq!((settings(&r).as_str(), &r["stock_was_fastest"]), ("", &true.into()));
+    assert_eq!(r["no_winner"], false);
     assert!(r["in_plain_english"].as_str().unwrap().contains("now you know"));
 }
 
@@ -124,8 +147,50 @@ fn an_old_engine_is_said_to_be_old() {
     let home = Home::new("old");
     let out = home.run("old", "normal", &["--tune", "Test-Model"]);
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("too old for this model's guesser"));
-    let r = home.tune("old", "normal");
+    let r = home.tune("old even", "normal");
+    assert_eq!(r["stock_was_fastest"], false);
+    assert_eq!(r["no_winner"], true);
+    assert_eq!(r["tests_that_could_not_run"], 3);
+    assert_eq!(r["unsupported_tests"].as_array().unwrap().len(), 3);
+    assert!(r["in_plain_english"].as_str().unwrap().contains("No winner"));
+    let saved = home.json("old", "normal", &["--results"]);
+    assert_eq!(saved[0]["stock_was_fastest"], false);
+    assert_eq!(saved[0]["unsupported_tests"], r["unsupported_tests"]);
     assert!(tests(&r).iter().all(|t| !t.0.contains("guesser")) && r["note"].as_str().unwrap().contains("too old"));
+}
+
+#[test]
+fn a_partial_search_can_still_prove_a_specific_gain() {
+    let home = Home::new("partial");
+    let r = home.tune("old", "normal");
+    assert_eq!(settings(&r), "--spec-type ngram-mod");
+    assert_eq!(r["stock_was_fastest"], false);
+    assert_eq!(r["no_winner"], false);
+    assert_eq!(r["tests_that_could_not_run"], 3);
+    assert!(r["unsettled"].as_str().unwrap().contains("guesser"));
+}
+
+#[test]
+fn a_local_helper_replaces_the_download_tip() {
+    let home = Home::new("suggest");
+    let models = home.0.join("models");
+    home.model("gemma-4-E4B-it-remix", 0, 0, 5 << 30);
+    let helper = "mtp-gemma-4-E4B-it-Q8_0.gguf";
+    let list = home.json("", "normal", &["--list"]);
+    assert_eq!(list["models"][1]["guesser_to_download"]["file"], helper);
+    fs::create_dir_all(models.join("original")).unwrap();
+    fs::create_dir_all(models.join("remix")).unwrap();
+    let name = "gemma-4-E4B-it-remix.gguf";
+    fs::rename(models.join(name), models.join("remix").join(name)).unwrap();
+    home.model("original/mtp-gemma-4-E4B-it-Q8_0", 1, 0, 1 << 28);
+    let list = home.json("", "normal", &["--list"]);
+    let m = &list["models"][1];
+    assert!(m["guesser_to_download"].is_null());
+    assert_eq!(m["guesser_elsewhere"]["made_for_the_original_model"], true);
+    assert_eq!(m["guesser_elsewhere"]["file"], models.join("original").join(helper).to_str().unwrap());
+    assert_eq!(m["guessers"].as_array().unwrap().len(), 0);
+    let text = home.run("", "normal", &["--list"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("You already have ~/models/original/"));
 }
 
 #[test]

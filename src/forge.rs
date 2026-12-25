@@ -1,6 +1,6 @@
 //! The tuner. Starts llama-server with one group of settings at a time, measures how fast the
 //! model reads and writes, and keeps a setting only when the gain is bigger than the noise, shows
-//! up again on a fresh start with new questions, and doesn't cost any right answers.
+//! up again on a fresh start with new questions, and passes the answer check.
 //!
 //! It only touches speed settings, never how the model picks its words. The exact wording can still
 //! differ: llama.cpp rounds a little differently when it works in bigger groups.
@@ -82,6 +82,9 @@ pub struct Outcome {
     pub args: Vec<String>,
     pub trials: Vec<Trial>,
     pub command: Vec<String>,
+    /// Applicable tests that this build of llama.cpp cannot start.
+    #[serde(default)]
+    pub unsupported: Vec<String>,
     /// Something the person should know about this result.
     #[serde(default)]
     pub note: Option<String>,
@@ -90,8 +93,19 @@ pub struct Outcome {
 impl Outcome {
     /// Tests that couldn't run at all, so nobody knows how fast they would have been.
     pub fn unknown(&self) -> usize {
-        self.trials.iter().filter(|t| t.speed.is_none()).count()
+        self.unsupported.len() + self.trials.iter().filter(|t| t.speed.is_none()).count()
     }
+
+    /// A fallback to stock is different from a clean comparison that found no gain.
+    pub fn no_winner(&self) -> bool {
+        self.args.is_empty() && (self.unknown() > 0 || self.note.is_some() || self.trials.len() <= 1
+            || self.trials.iter().any(|t| t.busy.is_some() || t.why.is_some()))
+    }
+
+    pub fn stock_was_fastest(&self) -> bool {
+        self.args.is_empty() && !self.no_winner()
+    }
+
     /// Right answers before and after, when both took the quiz.
     pub fn quiz(&self) -> Option<(u32, u32)> {
         let of = |label: &str| self.trials.iter().find(|t| t.label == label).and_then(|t| t.quiz);
@@ -198,7 +212,7 @@ fn lengths(kind: &str) -> &'static [&'static str] {
 }
 
 /// What's worth trying. Reading comes first, because guessers make the times jumpy.
-fn ideas(model: &Model, rig: &Rig, engine: &Engine, spills: bool) -> Vec<Idea> {
+fn ideas(model: &Model, rig: &Rig, engine: &Engine, spills: bool) -> (Vec<Idea>, Vec<String>) {
     let mut out = Vec::new();
     if spills {
         if rig.gpu.is_some() {
@@ -228,13 +242,13 @@ fn ideas(model: &Model, rig: &Rig, engine: &Engine, spills: bool) -> Vec<Idea> {
         }
     }
     out.push(idea(Kind::Echo, ECHO, &["--spec-type", "ngram-mod"]));
-    out.retain(|i| engine.takes(&i.args));
-    out
+    let (supported, skipped): (Vec<_>, Vec<_>) = out.into_iter().partition(|i| engine.takes(&i.args));
+    (supported, skipped.into_iter().map(|i| i.label).collect())
 }
 
 /// This model has a guesser, but the engine is too old to use it.
 pub fn too_old_for(model: &Model, engine: &Engine) -> bool {
-    !model.guessers.is_empty() && !ideas(model, &Rig::default(), engine, false).iter().any(|i| i.kind == Kind::Helper)
+    !model.guessers.is_empty() && !ideas(model, &Rig::default(), engine, false).0.iter().any(|i| i.kind == Kind::Helper)
 }
 
 /// Every test: stock, the ideas that are left, then the last race.
@@ -268,10 +282,13 @@ fn margin(a: &Speed, b: &Speed) -> f64 {
 /// Is `new` really faster than `old`, beyond the noise? Faster reading or editing must not cost writing speed.
 fn wins(new: &Speed, old: &Speed, kind: Kind) -> bool {
     let holds = new.write >= old.write * (1.0 - margin(new, old));
+    let (writes, reads) = (new.write > old.write * (1.0 + margin(new, old)), new.read > old.read * 1.10 && holds);
     match kind {
-        Kind::Batch => new.read > old.read * 1.10 && holds,
+        Kind::Batch => reads,
+        // it speeds up both, and reading often shows it first
+        Kind::Cache => writes || reads,
         Kind::Echo => old.edit > 0.0 && new.edit > old.edit * 1.3 && holds,
-        _ => new.write > old.write * (1.0 + margin(new, old)),
+        _ => writes,
     }
 }
 
@@ -284,14 +301,20 @@ fn proven(new: &Speed, old: &Speed, gains: &[Kind]) -> bool {
 pub fn reason(i: usize, trials: &[Trial]) -> String {
     let t = &trials[i];
     let Some(speed) = &t.speed else { return "couldn't run".into() };
+    if t.busy.is_some() {
+        return "disturbed: dropped".into();
+    }
+    if t.label.starts_with(STOCK) && t.why.is_some() {
+        return "check incomplete".into();
+    }
     if t.label.starts_with(STOCK) {
         return "the one to beat".into();
     }
     if t.label == WINNER {
+        if trials[..i].last().is_some_and(|stock| stock.label == AGAIN && (stock.busy.is_some() || stock.why.is_some())) {
+            return "no fair comparison".into();
+        }
         return if t.kept { "won again: KEPT" } else if t.why.is_some() { "failed the check" } else { "lost the rematch" }.into();
-    }
-    if t.busy.is_some() {
-        return "disturbed: dropped".into();
     }
     let best = trials[..i].iter().rev().find(|t| t.kept).unwrap_or(&trials[0]).speed.as_ref();
     let Some(best) = best else { return String::new() };
@@ -389,7 +412,7 @@ impl Job {
 
     fn tune(&self, tx: &Sender<Event>) -> Result<Outcome, String> {
         let mut trials: Vec<Trial> = Vec::new();
-        let _ = tx.send(Event::Plan(plan(&[], &ideas(&self.model, &self.rig, &self.engine, false))));
+        let _ = tx.send(Event::Plan(plan(&[], &ideas(&self.model, &self.rig, &self.engine, false).0)));
         let retries = Cell::new(2);
         let run = |step: usize, test: Test| -> Result<Report, String> {
             loop {
@@ -422,6 +445,10 @@ impl Job {
         };
 
         let mut stock = run(0, Test { args: &[], last: false })?;
+        // Do not let a disturbed baseline replace an earlier, usable result.
+        if let Some(name) = &stock.busy {
+            return Err(format!("{name} kept using the graphics card during the stock test. Close it and tune again."));
+        }
         let Some(first) = &stock.speed else { return Err(stock.why.unwrap_or_default()) };
         // When a model doesn't fit, llama.cpp fills the card up to about 1 GB and leaves the rest outside.
         let outside = self.model.size / 1024 / 1024 > first.vram_mib * 97 / 100;
@@ -436,7 +463,7 @@ impl Job {
         let first = stock.speed.unwrap_or_default();
 
         let (mut best, mut args, mut gains) = (first.clone(), Vec::new(), Vec::new());
-        let mut todo = ideas(&self.model, &self.rig, &self.engine, spills);
+        let (mut todo, unsupported) = ideas(&self.model, &self.rig, &self.engine, spills);
         while !todo.is_empty() {
             let _ = tx.send(Event::Plan(plan(&trials, &todo)));
             let idea = todo.remove(0);
@@ -472,18 +499,27 @@ impl Job {
             let mut new = run(trials.len(), Test { args: &args, last: true })?;
             unsteady(&mut new);
             let mut holds = false;
-            if let (Some(o), Some(n)) = (&old.speed, &new.speed) {
-                (before, after) = (o.clone(), n.clone());
-                holds = proven(n, o, &gains) && proven(&average(&best, n), &average(&first, o), &gains);
+            // Never publish a disturbed stock time. The initial stock run was clean.
+            if let Some(o) = old.speed.as_ref().filter(|_| old.busy.is_none()) {
+                before = o.clone();
+                if let Some(n) = &new.speed {
+                    after = n.clone();
+                    holds = proven(n, o, &gains) && proven(&average(&best, n), &average(&first, o), &gains);
+                }
             }
             if let Some(name) = old.busy.as_ref().or(new.busy.as_ref()) {
                 note = Some(format!("{name} was using your graphics card during the last race. That isn't fair, so nothing was kept. Close it and tune again."));
                 holds = false;
-            }
-            if holds {
-                note = worse(old.quiz, new.quiz).or(new.why.clone());
-                holds = note.is_none();
-                new.why = note.clone();
+            } else if let Some(why) = &old.why {
+                note = Some(format!("Stock couldn't finish the last race. Try again. {why}"));
+                holds = false;
+            } else if let Some(why) = &new.why {
+                note = Some(format!("The faster setting couldn't finish the last race. {why}"));
+                holds = false;
+            } else if let Some(problem) = worse(old.quiz, new.quiz) {
+                new.why = Some(problem.clone());
+                note = Some(problem);
+                holds = false;
             }
             record(&mut trials, WINNER, &args, &new, holds);
             if !holds {
@@ -492,10 +528,10 @@ impl Job {
             }
         }
         if too_old_for(&self.model, &self.engine) {
-            note = Some("This model has a guesser, but your llama.cpp is too old to use it. Updating llama.cpp is probably your biggest win.".into());
+            note.get_or_insert_with(|| "This model has a guesser, but your llama.cpp is too old to use it. Update llama.cpp and tune again.".into());
         }
         let command = self.engine.line(&self.model.path, self.context, &args, CHAT_PORT);
-        Ok(Outcome { context: self.context, before, after, args, trials, command, note })
+        Ok(Outcome { context: self.context, before, after, args, trials, command, unsupported, note })
     }
 
     /// Start the server with these settings, time it, stop it. Also says who else used the card meanwhile.
@@ -603,15 +639,15 @@ impl Job {
         let free_mib = self.rig.vram_mib.saturating_sub(now);
 
         // Each round writes a story and some code: guessers do better on one than the other.
-        let jobs = [(exam::STORY, "Timing a story"), (exam::CODE, "Timing some code")];
-        let prompts = jobs.map(|(job, _)| http::as_chat(port, &format!("{}\n{job}", exam::notes(work.notes))));
+        let jobs = ["Timing a story", "Timing some code"];
+        let prompts = exam::prompts(work.notes, test.last).map(|p| http::as_chat(port, &p));
         let rounds = rounds(test.args);
         let (mut each, mut read_tokens, mut read_ms) = (Vec::new(), 0.0, 0.0);
         let end = if test.last { 0.6 } else { 0.95 };
         for round in 0..rounds {
             let (mut tokens, mut ms) = (0.0, 0.0);
             for (i, prompt) in prompts.iter().enumerate() {
-                phase(jobs[i].1, 0.25 + (end - 0.25) * (round * 2 + i as u32) as f32 / (rounds * 2) as f32);
+                phase(jobs[i], 0.25 + (end - 0.25) * (round * 2 + i as u32) as f32 / (rounds * 2) as f32);
                 let seed = round + if test.last { 107 } else { 7 };
                 // reading takes the same time every time, so later rounds may skip it
                 let again = round >= ROUNDS;
@@ -630,7 +666,7 @@ impl Job {
         let mut edit = 0.0;
         if test.args.is_empty() || test.args.iter().any(|a| a == "--spec-type") {
             phase("Editing a program", end);
-            let t = http::ask(port, &Question { temperature: 0.0, fill: false, ..question(&exam::edit(), work.tokens * 2, 1) }, &mut |s| drop(tx.send(Event::Live(s))))?;
+            let t = http::ask(port, &Question { temperature: 0.0, fill: false, ..question(&exam::edit(test.last), work.tokens * 2, 1) }, &mut |s| drop(tx.send(Event::Live(s))))?;
             edit = t.write_n / t.write_ms * 1000.0;
         }
         let (write, noise) = settle(&each);
@@ -667,11 +703,11 @@ impl Job {
 
 /// Did the winner get clearly more wrong? One or two answers more or less is chance.
 fn worse(stock: Option<u32>, winner: Option<u32>) -> Option<String> {
-    let (stock, winner) = (stock?, winner?);
-    // when stock can't do the quiz either, it says nothing about the settings
-    let fair = stock * 5 >= exam::QUESTIONS * 4;
+    let (Some(stock), Some(winner)) = (stock, winner) else {
+        return Some("The quiz didn't finish for both settings. Tune again to check the answers.".into());
+    };
     let text = format!("A faster setting turned up, but it got only {winner} of {} quiz questions right, and stock got {stock}. Fast and wrong is no use, so it's out.", exam::QUESTIONS);
-    (fair && winner + 3 <= stock).then_some(text)
+    (winner + 3 <= stock).then_some(text)
 }
 
 /// Start a server, with its output in a log file.
@@ -804,7 +840,7 @@ mod tests {
         let old = knowing("--spec-type ngram-mod -ub -t -fitt");
         let model = Model { guessers: vec![Guesser::BuiltIn], experts: 8, ..Model::default() };
         let rig = Rig { gpu: Some("card".into()), cores: 8, ..Rig::default() };
-        let labels = |engine, spills| ideas(&model, &rig, engine, spills).into_iter().map(|i| i.label).collect::<Vec<_>>();
+        let labels = |engine, spills| ideas(&model, &rig, engine, spills).0.into_iter().map(|i| i.label).collect::<Vec<_>>();
         assert_eq!(labels(&new, false), ["bigger reading bites (2048)", "built-in guesser, 3 ahead", "built-in guesser, 2 ahead", "built-in guesser, 5 ahead", ECHO]);
         assert_eq!(labels(&old, true), [PACK, "4 CPU workers", "6 CPU workers", "bigger reading bites (1024)", "bigger reading bites (2048)", ECHO]);
         assert_eq!(labels(&new, true)[0], CACHE);
@@ -825,6 +861,10 @@ mod tests {
         assert!(!proven(&Speed { read: 250.0, ..shaky(136.3) }, &shaky(136.6), &[Kind::Memory]));
         // faster reading doesn't count when it costs writing speed
         assert!(wins(&speed(99.0, 120.0), &speed(100.0, 100.0), Kind::Batch));
+        // seen on a 4090: writing was too shaky to call, but reading more than doubled
+        assert!(wins(&Speed { read: 240.0, ..shaky(162.2) }, &shaky(139.6), Kind::Cache));
+        assert!(!wins(&Speed { read: 240.0, ..shaky(100.0) }, &shaky(139.6), Kind::Cache));
+        assert!(!wins(&shaky(139.0), &shaky(139.6), Kind::Cache));
         assert!(!wins(&speed(90.0, 120.0), &speed(100.0, 100.0), Kind::Batch));
         let edits = |write, edit| Speed { edit, ..speed(write, 1.0) };
         assert!(wins(&edits(100.0, 300.0), &edits(100.0, 100.0), Kind::Echo));
@@ -838,8 +878,8 @@ mod tests {
     fn wrong_answers_cost_the_win() {
         assert!(worse(Some(58), Some(55)).is_some());
         assert!(worse(Some(58), Some(56)).is_none());
-        assert!(worse(Some(30), Some(10)).is_none()); // stock can't do it either
-        assert!(worse(None, Some(10)).is_none());
+        assert!(worse(Some(30), Some(10)).is_some());
+        assert!(worse(None, Some(10)).is_some());
     }
 
     #[test]

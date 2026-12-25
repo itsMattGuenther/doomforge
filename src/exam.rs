@@ -11,7 +11,20 @@ pub const FULL: Work = Work { notes: 110, tokens: 200, essay: 1000 };
 pub const SMALL: Work = Work { notes: 30, tokens: 100, essay: 200 };
 
 pub const STORY: &str = "Write a long, detailed story that uses as many of these notes as possible.";
-pub const CODE: &str = "Write a complete Python program, with comments, that loads these notes and searches, sorts and summarizes them.";
+const CODE: &str = "Write a complete Python program, with comments, that loads these notes and searches, sorts and summarizes them.";
+
+/// Both sides of the rematch get the same unseen tasks, with the same amount of reading.
+pub fn prompts(count: usize, last: bool) -> [String; 2] {
+    let (tasks, records) = if last {
+        ([
+            "Write a detailed mystery story about a missing item. Use clues from these notes to solve it.",
+            "Write a complete Python program that finds duplicate items in these notes and prints a report by day. Include tests.",
+        ], notes(count).replace("shelf", "drawer").replace("checked", "logged"))
+    } else {
+        ([STORY, CODE], notes(count))
+    };
+    tasks.map(|task| format!("{records}\n{task}"))
+}
 
 /// 110 notes are about 3,500 tokens, so reading speed gets a fair test too.
 pub fn notes(count: usize) -> String {
@@ -57,8 +70,9 @@ pub fn grade(sheet: usize, count: usize, answer: &str) -> u32 {
 }
 
 /// The start of a program that the model has to write out again with one name changed: like editing your own text.
-pub fn edit() -> String {
-    format!("Here is a Python program:\n\n```python\n{PROGRAM}```\n\nHere is the same program, with the function `report` renamed to `summary` and nothing else changed:\n\n```python\n")
+pub fn edit(last: bool) -> String {
+    let (from, to) = if last { ("search", "find_notes") } else { ("report", "summary") };
+    format!("Here is a Python program:\n\n```python\n{PROGRAM}```\n\nHere is the same program, with the function `{from}` renamed to `{to}` and nothing else changed:\n\n```python\n")
 }
 
 const PROGRAM: &str = r#"import csv
@@ -124,6 +138,18 @@ if __name__ == "__main__":
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rematch_has_new_questions() {
+        let first = prompts(FULL.notes, false);
+        let last = prompts(FULL.notes, true);
+        assert_eq!(last, prompts(FULL.notes, true));
+        for (a, b) in first.iter().zip(&last) {
+            assert_ne!(a.lines().next(), b.lines().next());
+            assert_ne!(a.lines().last(), b.lines().last());
+        }
+        assert_ne!(edit(false), edit(true));
+    }
 
     #[test]
     fn the_quiz_knows_its_own_answers() {

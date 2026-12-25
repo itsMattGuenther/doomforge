@@ -9,6 +9,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    io::{self, Write},
     sync::{atomic::Ordering::Relaxed, mpsc::RecvTimeoutError},
     time::Duration,
 };
@@ -55,7 +56,12 @@ fn choose<T: Clone>(all: &[T], name: impl Fn(&T) -> &str, typed: &str, hint: &st
 impl App {
     pub fn plainly(&mut self, p: &Plain) -> Result<(), String> {
         if p.list {
-            self.list(p.json);
+            if let Err(e) = self.list(p.json) {
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(e.to_string());
+            }
         }
         if p.check {
             self.check(p.json);
@@ -88,20 +94,27 @@ impl App {
         Fit::guess(m, &self.rig, 0)
     }
 
-    fn list(&self, as_json: bool) {
+    fn list(&self, as_json: bool) -> io::Result<()> {
+        let mut out = io::stdout().lock();
         let found = &self.found;
         if !as_json {
             for m in &found.models {
-                let more = m.missing.clone().unwrap_or(self.fit(m).label().into());
-                println!("{:>8}  {:<12}  {}{}", help::size(m.size), more, m.name, if m.ollama { "  (Ollama)" } else { "" });
+                let more = m.missing.as_deref().unwrap_or_else(|| self.fit(m).label());
+                let source = if m.ollama { "  (Ollama)" } else { "" };
+                let (label, detail) = help::guesser(m, self.engine.as_ref());
+                let helper = if m.guessers.is_empty() { String::new() } else { format!("  {label}") };
+                writeln!(out, "{:>8}  {:<12}  {}{source}{helper}", help::size(m.size), more, m.name)?;
+                if m.advice.is_some() {
+                    writeln!(out, "            {label}. {detail}")?;
+                }
             }
             if found.models.is_empty() {
-                println!("{}", help::no_models(found));
+                writeln!(out, "{}", help::no_models(found))?;
             }
             if !found.broken.is_empty() {
-                println!("Couldn't read: {}", found.broken.join(", "));
+                writeln!(out, "Couldn't read: {}", found.broken.join(", "))?;
             }
-            return;
+            return Ok(());
         }
         let fit = |f: Fit| ["fits", "just fits", "partly in normal memory: slower", "too big"][f as usize];
         let model = |m: &Model| {
@@ -113,17 +126,24 @@ impl App {
                 "name": m.name, "title": m.title, "file": m.path, "gb": round(m.size as f64 / f64::from(1 << 30)), "quantization": m.quant,
                 "fit": fit(self.fit(m)),
                 "missing": m.missing, "from_ollama": m.ollama, "max_context": m.max_context, "guessers": guessers,
-                "guesser_to_download": m.advice.as_ref().map(|a| json!({ "file": a.file, "huggingface_repo": a.repo, "made_for_the_original_model": a.remix })),
-                "tuned": self.saved_for(m).map(|s| json!({ "writes_tokens_per_second": round(s.outcome.after.write), "out_of_date": self.stale(s) })),
+                "guesser_elsewhere": m.advice.as_ref().and_then(|a| a.local.as_ref().map(|path| json!({
+                    "file": path, "made_for_the_original_model": a.remix
+                }))),
+                "guesser_to_download": m.advice.as_ref().filter(|a| a.local.is_none()).map(|a| json!({ "file": a.file, "huggingface_repo": a.repo, "made_for_the_original_model": a.remix })),
+                "tuned": self.saved_for(m).map(|s| json!({
+                    "writes_tokens_per_second": round(s.outcome.after.write), "out_of_date": self.stale(s),
+                    "no_winner": s.outcome.no_winner(), "stock_was_fastest": s.outcome.stock_was_fastest(),
+                })),
             })
         };
-        show(json!({
+        let report = json!({
             "pc": self.rig,
             "engine": self.engine.as_ref().map(|e| json!({ "name": e.title(), "program": e.path(), "problem": self.idle.as_ref().map(|card| help::idle_card(card, e)) })),
             "looked_in": found.looked.iter().map(|(p, n)| json!({ "folder": p, "models": n })).collect::<Vec<_>>(),
             "unreadable": found.broken,
             "models": found.models.iter().map(model).collect::<Vec<_>>(),
-        }));
+        });
+        writeln!(out, "{report:#}")
     }
 
     fn check(&self, as_json: bool) {
@@ -155,7 +175,7 @@ impl App {
         }
         for s in all {
             println!("{}\n  {}", self.title_of(&s.model), help::verdict(&s.outcome));
-            for more in [help::unsettled(&s.outcome), self.stale(s)].into_iter().flatten() {
+            for more in [help::range(&s.outcome), help::quiz(&s.outcome), help::unsettled(&s.outcome), s.outcome.note.clone(), help::disturbed(&s.outcome), self.stale(s)].into_iter().flatten() {
                 println!("  {more}");
             }
         }
@@ -174,7 +194,8 @@ impl App {
         }));
         json!({
             "model": self.title_of(&s.model), "file": s.model, "engine": s.engine, "measured_at": s.when, "context": o.context,
-            "stock_was_fastest": o.args.is_empty() && o.unknown() == 0,
+            "stock_was_fastest": o.stock_was_fastest(), "no_winner": o.no_winner(), "speed_range": help::range(o),
+            "unsupported_tests": o.unsupported, "unsettled": help::unsettled(o),
             "before": speed(&o.before), "after": speed(&o.after),
             "writing_change_percent": round(percent(o.after.write, o.before.write)), "reading_change_percent": round(percent(o.after.read, o.before.read)),
             "settings": o.args, "in_plain_english": help::verdict(o), "tests_that_could_not_run": o.unknown(), "quiz": help::quiz(o),

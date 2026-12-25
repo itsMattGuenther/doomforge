@@ -3,3 +3,5 @@ __pycache__/
 /.original/
 /music/*
 !/music/.gitkeep
+
+/bench/local/

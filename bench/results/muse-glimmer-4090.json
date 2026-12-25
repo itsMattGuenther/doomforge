@@ -1,0 +1,647 @@
+{
+  "hardware": {
+    "gpu": "GeForce RTX 4090",
+    "vram_mib": 24564,
+    "cpu": "AMD Ryzen 9 7950X3D 16-Core Processor",
+    "cores": 16,
+    "threads": 32,
+    "ram_mib": 63926,
+    "shared": false
+  },
+  "tuning": {
+    "after": {
+      "edits_tokens_per_second": 724.6,
+      "graphics_memory_mib": 17606,
+      "reads_tokens_per_second": 3178.9,
+      "writes_tokens_per_second": 210.2,
+      "writes_words_per_second": 157.7
+    },
+    "before": {
+      "edits_tokens_per_second": 51.5,
+      "graphics_memory_mib": 15164,
+      "reads_tokens_per_second": 3337.7,
+      "writes_tokens_per_second": 50.7,
+      "writes_words_per_second": 38.0
+    },
+    "context": 16384,
+    "disturbed": null,
+    "engine": "llama.cpp, build 13548",
+    "file": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "in_plain_english": "A 400-word answer: 11 seconds before, 2.5 now. Making a small change to text you paste: 14.1 times as fast.",
+    "measured_at": 1798119613,
+    "model": "Muse Glimmer 1.5 30B",
+    "no_winner": false,
+    "note": null,
+    "out_of_date": null,
+    "quiz": "Stock got 60 of 60 right and the challenger got 60. The quiz can miss small differences.",
+    "reading_change_percent": -4.8,
+    "settings": [
+      "--spec-draft-n-max",
+      "15",
+      "-md",
+      "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "--spec-type",
+      "draft-dflash,ngram-mod"
+    ],
+    "speed_range": "It depends on what it writes: stories 200 words a second, code 115. The slowest answer had 102, the fastest 897.",
+    "stock_was_fastest": false,
+    "tests": [
+      {
+        "disturbed_by": null,
+        "kept": false,
+        "name": "stock settings",
+        "outcome": "the one to beat",
+        "problem": null,
+        "quiz_right": null,
+        "settings": [],
+        "speed": {
+          "edits_tokens_per_second": 50.7,
+          "graphics_memory_mib": 15164,
+          "reads_tokens_per_second": 3277.5,
+          "writes_tokens_per_second": 49.4,
+          "writes_words_per_second": 37.0
+        },
+        "writing_uncertainty_percent": 1.4
+      },
+      {
+        "disturbed_by": null,
+        "kept": false,
+        "name": "bigger reading bites (2048)",
+        "outcome": "reads no faster",
+        "problem": null,
+        "quiz_right": null,
+        "settings": [
+          "-ub",
+          "2048"
+        ],
+        "speed": {
+          "edits_tokens_per_second": null,
+          "graphics_memory_mib": 15750,
+          "reads_tokens_per_second": 3337.8,
+          "writes_tokens_per_second": 50.2,
+          "writes_words_per_second": 37.6
+        },
+        "writing_uncertainty_percent": 0.1
+      },
+      {
+        "disturbed_by": null,
+        "kept": true,
+        "name": "guesser file, 3 ahead",
+        "outcome": "faster: KEPT",
+        "problem": null,
+        "quiz_right": null,
+        "settings": [
+          "--spec-type",
+          "draft-dflash",
+          "--spec-draft-n-max",
+          "3",
+          "-md",
+          "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+        ],
+        "speed": {
+          "edits_tokens_per_second": 151.2,
+          "graphics_memory_mib": 17606,
+          "reads_tokens_per_second": 3061.6,
+          "writes_tokens_per_second": 130.1,
+          "writes_words_per_second": 97.6
+        },
+        "writing_uncertainty_percent": 1.9
+      },
+      {
+        "disturbed_by": null,
+        "kept": true,
+        "name": "guesser file, 7 ahead",
+        "outcome": "faster: KEPT",
+        "problem": null,
+        "quiz_right": null,
+        "settings": [
+          "--spec-type",
+          "draft-dflash",
+          "--spec-draft-n-max",
+          "7",
+          "-md",
+          "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+        ],
+        "speed": {
+          "edits_tokens_per_second": 268.0,
+          "graphics_memory_mib": 17606,
+          "reads_tokens_per_second": 3134.9,
+          "writes_tokens_per_second": 203.0,
+          "writes_words_per_second": 152.2
+        },
+        "writing_uncertainty_percent": 7.6
+      },
+      {
+        "disturbed_by": null,
+        "kept": true,
+        "name": "guesser file, 15 ahead",
+        "outcome": "faster: KEPT",
+        "problem": null,
+        "quiz_right": null,
+        "settings": [
+          "--spec-type",
+          "draft-dflash",
+          "--spec-draft-n-max",
+          "15",
+          "-md",
+          "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+        ],
+        "speed": {
+          "edits_tokens_per_second": 436.3,
+          "graphics_memory_mib": 17606,
+          "reads_tokens_per_second": 3217.5,
+          "writes_tokens_per_second": 239.4,
+          "writes_words_per_second": 179.5
+        },
+        "writing_uncertainty_percent": 12.7
+      },
+      {
+        "disturbed_by": null,
+        "kept": true,
+        "name": "reuse your own text",
+        "outcome": "edits faster: KEPT",
+        "problem": null,
+        "quiz_right": null,
+        "settings": [
+          "--spec-draft-n-max",
+          "15",
+          "-md",
+          "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "--spec-type",
+          "draft-dflash,ngram-mod"
+        ],
+        "speed": {
+          "edits_tokens_per_second": 641.6,
+          "graphics_memory_mib": 17606,
+          "reads_tokens_per_second": 3166.6,
+          "writes_tokens_per_second": 288.9,
+          "writes_words_per_second": 216.7
+        },
+        "writing_uncertainty_percent": 19.2
+      },
+      {
+        "disturbed_by": null,
+        "kept": false,
+        "name": "stock settings, again",
+        "outcome": "the one to beat",
+        "problem": null,
+        "quiz_right": 60,
+        "settings": [],
+        "speed": {
+          "edits_tokens_per_second": 51.5,
+          "graphics_memory_mib": 15164,
+          "reads_tokens_per_second": 3337.7,
+          "writes_tokens_per_second": 50.7,
+          "writes_words_per_second": 38.0
+        },
+        "writing_uncertainty_percent": 0.4
+      },
+      {
+        "disturbed_by": null,
+        "kept": true,
+        "name": "the winner, again",
+        "outcome": "won again: KEPT",
+        "problem": null,
+        "quiz_right": 60,
+        "settings": [
+          "--spec-draft-n-max",
+          "15",
+          "-md",
+          "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "--spec-type",
+          "draft-dflash,ngram-mod"
+        ],
+        "speed": {
+          "edits_tokens_per_second": 724.6,
+          "graphics_memory_mib": 17606,
+          "reads_tokens_per_second": 3178.9,
+          "writes_tokens_per_second": 210.2,
+          "writes_words_per_second": 157.7
+        },
+        "writing_uncertainty_percent": 25.8
+      }
+    ],
+    "tests_that_could_not_run": 0,
+    "unsettled": null,
+    "unsupported_tests": [],
+    "writing_change_percent": 314.6
+  },
+  "independent": {
+    "target": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "engine": "llama-server",
+    "ways": {
+      "default": [],
+      "room": [
+        "-c",
+        "16384"
+      ],
+      "by hand": [
+        "-c",
+        "16384",
+        "--spec-type",
+        "draft-dflash",
+        "-md",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+      ],
+      "tuned": [
+        "-c",
+        "16384",
+        "-np",
+        "1",
+        "--spec-draft-n-max",
+        "15",
+        "-md",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--spec-type",
+        "draft-dflash,ngram-mod"
+      ]
+    },
+    "summary": {
+      "default": {
+        "seconds": 10.054083340541224,
+        "best": 10.036771189033711,
+        "worst": 10.187655975714733,
+        "failed": 0
+      },
+      "room": {
+        "seconds": 10.056166026498737,
+        "best": 10.040530194753437,
+        "worst": 10.064066992105445,
+        "failed": 0
+      },
+      "by hand": {
+        "seconds": 4.772674098601003,
+        "best": 4.706483427174264,
+        "worst": 5.086927064896631,
+        "failed": 0
+      },
+      "tuned": {
+        "seconds": 4.090962861822585,
+        "best": 3.7784414016433794,
+        "worst": 4.142494855284375,
+        "failed": 0
+      }
+    },
+    "runs": {
+      "default": [
+        {
+          "before": {
+            "card": "97, 3728",
+            "load": 2.6
+          },
+          "answers": {
+            "chat": {
+              "tokens": 500,
+              "first": 0.13745297500281595,
+              "seconds": 9.827917950999108
+            },
+            "code": {
+              "tokens": 700,
+              "first": 0.1512097960076062,
+              "seconds": 13.728035049003665
+            },
+            "long": {
+              "tokens": 500,
+              "first": 0.8683386039920151,
+              "seconds": 10.673185102990828
+            },
+            "edit": {
+              "tokens": 700,
+              "first": 0.22967201899155043,
+              "seconds": 13.776339333999204
+            }
+          }
+        },
+        {
+          "before": {
+            "card": "92, 3679",
+            "load": 1.9
+          },
+          "answers": {
+            "chat": {
+              "tokens": 500,
+              "first": 0.14269126500585116,
+              "seconds": 9.7779346180032
+            },
+            "code": {
+              "tokens": 700,
+              "first": 0.15318345800915267,
+              "seconds": 13.786996810013079
+            },
+            "long": {
+              "tokens": 500,
+              "first": 0.8821427449875046,
+              "seconds": 10.620721139988746
+            },
+            "edit": {
+              "tokens": 667,
+              "first": 0.22736853698734194,
+              "seconds": 13.299743534997106
+            }
+          }
+        },
+        {
+          "before": {
+            "card": "100, 3631",
+            "load": 1.3
+          },
+          "answers": {
+            "chat": {
+              "tokens": 500,
+              "first": 0.14299154999025632,
+              "seconds": 9.924299550999422
+            },
+            "code": {
+              "tokens": 700,
+              "first": 0.15554186698864214,
+              "seconds": 13.74136334999639
+            },
+            "long": {
+              "tokens": 500,
+              "first": 0.8856248819938628,
+              "seconds": 10.87732524900639
+            },
+            "edit": {
+              "tokens": 700,
+              "first": 0.24038990000553895,
+              "seconds": 14.18723539399798
+            }
+          }
+        }
+      ],
+      "room": [
+        {
+          "before": {
+            "card": "74, 3679",
+            "load": 1.7
+          },
+          "answers": {
+            "chat": {
+              "tokens": 500,
+              "first": 0.13732521000201814,
+              "seconds": 9.901118175999727
+            },
+            "code": {
+              "tokens": 700,
+              "first": 0.15216438900097273,
+              "seconds": 13.750477428999147
+            },
+            "long": {
+              "tokens": 500,
+              "first": 0.8849673700024141,
+              "seconds": 10.628214930999093
+            },
+            "edit": {
+              "tokens": 700,
+              "first": 0.22629095299635082,
+              "seconds": 13.867231376993004
+            }
+          }
+        },
+        {
+          "before": {
+            "card": "47, 3907",
+            "load": 2.3
+          },
+          "answers": {
+            "chat": {
+              "tokens": 500,
+              "first": 0.13786284100206103,
+              "seconds": 9.786937618002412
+            },
+            "code": {
+              "tokens": 700,
+              "first": 0.15360277600120753,
+              "seconds": 13.88602930799243
+            },
+            "long": {
+              "tokens": 500,
+              "first": 0.8854377869865857,
+              "seconds": 10.695623933992465
+            },
+            "edit": {
+              "tokens": 667,
+              "first": 0.22967955700005405,
+              "seconds": 13.104562594991876
+            }
+          }
+        },
+        {
+          "before": {
+            "card": "100, 3605",
+            "load": 2.1
+          },
+          "answers": {
+            "chat": {
+              "tokens": 500,
+              "first": 0.1411984270089306,
+              "seconds": 9.81111207100912
+            },
+            "code": {
+              "tokens": 700,
+              "first": 0.15229708499100525,
+              "seconds": 13.7751156680024
+            },
+            "long": {
+              "tokens": 500,
+              "first": 0.87832224999147,
+              "seconds": 10.601937102997908
+            },
+            "edit": {
+              "tokens": 700,
+              "first": 0.2303825380076887,
+              "seconds": 13.873584579007002
+            }
+          }
+        }
+      ],
+      "by hand": [
+        {
+          "before": {
+            "card": "4, 3764",
+            "load": 2.7
+          },
+          "answers": {
+            "chat": {
+              "tokens": 500,
+              "first": 0.10803948300599586,
+              "seconds": 5.923044168011984
+            },
+            "code": {
+              "tokens": 700,
+              "first": 0.1321058370085666,
+              "seconds": 7.1282972269982565
+            },
+            "long": {
+              "tokens": 500,
+              "first": 0.9218798490037443,
+              "seconds": 5.2295712280028965
+            },
+            "edit": {
+              "tokens": 700,
+              "first": 0.2215227050037356,
+              "seconds": 5.7448327820020495
+            }
+          }
+        },
+        {
+          "before": {
+            "card": "66, 3694",
+            "load": 1.9
+          },
+          "answers": {
+            "chat": {
+              "tokens": 500,
+              "first": 0.10674715199274942,
+              "seconds": 5.6330754199880175
+            },
+            "code": {
+              "tokens": 700,
+              "first": 0.13525326100352686,
+              "seconds": 7.107579092000378
+            },
+            "long": {
+              "tokens": 500,
+              "first": 0.90155776499887,
+              "seconds": 4.742229907991714
+            },
+            "edit": {
+              "tokens": 700,
+              "first": 0.22369657100352924,
+              "seconds": 5.093968400993617
+            }
+          }
+        },
+        {
+          "before": {
+            "card": "64, 3615",
+            "load": 1.7
+          },
+          "answers": {
+            "chat": {
+              "tokens": 500,
+              "first": 0.10806865099584684,
+              "seconds": 5.790875834005419
+            },
+            "code": {
+              "tokens": 700,
+              "first": 0.12808914699417073,
+              "seconds": 7.023152636989835
+            },
+            "long": {
+              "tokens": 500,
+              "first": 0.8809565580013441,
+              "seconds": 4.244527423987165
+            },
+            "edit": {
+              "tokens": 700,
+              "first": 0.19970097999612335,
+              "seconds": 5.283589993996429
+            }
+          }
+        }
+      ],
+      "tuned": [
+        {
+          "before": {
+            "card": "100, 3679",
+            "load": 2.2
+          },
+          "answers": {
+            "chat": {
+              "tokens": 500,
+              "first": 0.11670092299755197,
+              "seconds": 5.9480100000073435
+            },
+            "code": {
+              "tokens": 700,
+              "first": 0.13754549600707833,
+              "seconds": 6.648963147003087
+            },
+            "long": {
+              "tokens": 500,
+              "first": 0.8565900419926038,
+              "seconds": 2.8061465729988413
+            },
+            "edit": {
+              "tokens": 700,
+              "first": 0.22702216799370944,
+              "seconds": 4.004609676994733
+            }
+          }
+        },
+        {
+          "before": {
+            "card": "100, 3679",
+            "load": 2.3
+          },
+          "answers": {
+            "chat": {
+              "tokens": 500,
+              "first": 0.11892736300069373,
+              "seconds": 6.251944408999407
+            },
+            "code": {
+              "tokens": 700,
+              "first": 0.13667679599893745,
+              "seconds": 5.156390559990541
+            },
+            "long": {
+              "tokens": 500,
+              "first": 0.8650644190056482,
+              "seconds": 3.070248089003144
+            },
+            "edit": {
+              "tokens": 700,
+              "first": 0.22274603100959212,
+              "seconds": 2.9518117920088116
+            }
+          }
+        },
+        {
+          "before": {
+            "card": "100, 3615",
+            "load": 1.5
+          },
+          "answers": {
+            "chat": {
+              "tokens": 500,
+              "first": 0.12197825498878956,
+              "seconds": 6.218911055999342
+            },
+            "code": {
+              "tokens": 700,
+              "first": 0.1314866020111367,
+              "seconds": 6.448135471000569
+            },
+            "long": {
+              "tokens": 500,
+              "first": 0.8442118819948519,
+              "seconds": 3.8206872529990505
+            },
+            "edit": {
+              "tokens": 700,
+              "first": 0.22191364200261887,
+              "seconds": 2.6943980859941803
+            }
+          }
+        }
+      ]
+    },
+    "comparison": {
+      "baseline": "default",
+      "speedup": 2.4576325134523413,
+      "noticeable": true,
+      "vs_by_hand": 1.1666383342513909,
+      "beats_by_hand": true
+    },
+    "quiz": {
+      "stock": 60,
+      "tuned": 60,
+      "passed": true,
+      "engine": "llama.cpp, build 13548",
+      "measured_at": 1798119613
+    },
+    "repeats": 3
+  }
+}

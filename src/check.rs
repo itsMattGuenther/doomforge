@@ -97,8 +97,9 @@ fn judge(app: &str, s: &Setup, m: &Model, rig: &Rig, on_card: Option<u64>) -> Ve
     if s.guesser.is_none() {
         if !m.guessers.is_empty() {
             out.push("It has a guesser, a small helper that can make it write much faster, and it's off. Tune this model to see what it's worth.".into());
-        } else if let Some(a) = &m.advice {
-            out.push(format!("There's a guesser for it that could make it write faster: {} from {} on Hugging Face.", a.file, a.repo));
+        } else if m.advice.is_some() {
+            let (title, text) = crate::help::guesser(m, None);
+            out.push(format!("{title}. {text}"));
         }
     }
     if let Some(c) = s.context.filter(|c| (1..=4096).contains(c) && m.max_context > 8192) {

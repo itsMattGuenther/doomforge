@@ -10,6 +10,6 @@ case "$1" in
   --query-gpu=clocks*) echo "2000, 3000";;
   pmon)
     echo '# gpu pid type sm mem fb command'
-    [ "$SMI" = taken ] && echo x >> "$HOME/looks" && echo "0 4194304 C 1 1 $(($(wc -l < "$HOME/looks") * 600)) game"
+    { [ "$SMI" = taken ] || [ -e "$HOME/busy" ]; } && echo x >> "$HOME/looks" && echo "0 4194304 C 1 1 $(($(wc -l < "$HOME/looks") * 600)) game"
     ;;
 esac

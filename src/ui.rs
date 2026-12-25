@@ -390,6 +390,7 @@ fn next_step(app: &App) -> Advice {
                         "{} was tuned with room for {} tokens, and you picked {}. Press ENTER to tune it again.",
                         m.title, help::thousands(s.outcome.context as f64), help::thousands(app.context_for(m) as f64))),
                     Some(s) if app.stale(s).is_some() => act(format!("{} was tuned before something changed. Press ENTER to tune it again, or 3 to use it as it is.", m.title)),
+                    Some(s) if s.outcome.no_winner() => act(format!("No winner for {}. Press 3 for details or ENTER to try again.", m.title)),
                     Some(_) => act(format!("{} is already tuned. Press 3 to use it, or ENTER to tune it again.", m.title)),
                     None if app.rig.gpu.is_some() => act(format!("Press ENTER to tune {}. About 5 minutes on a fast card, longer on a slow one. Your fans will get loud.", m.title)),
                     None => act(format!("Press ENTER to tune {}. Without a graphics card this can take an hour. X stops it.", m.title)),
@@ -469,6 +470,7 @@ fn models(buf: &mut Buffer, app: &App, area: Rect) {
         let fits = if m.missing.is_some() { "✗ incomplete" } else { fit.label() };
         put(buf, list, end + 10, y, fits, style(if m.missing.is_some() { t.bad } else { fit_ink(t, fit) }));
         match app.saved_for(m) {
+            Some(s) if s.outcome.no_winner() => put(buf, list, end + 24, y, "not settled", bold(t.hot)),
             Some(s) => put(buf, list, end + 24, y, &format!("{:.0} words/s", words(s.outcome.after.write)), bold(t.good)),
             None => put(buf, list, end + 24, y, "not tuned", ink(if on { t.dim } else { mix(t.dim, t.bg, 0.2) })),
         };
@@ -675,29 +677,28 @@ fn results(buf: &mut Buffer, app: &App, area: Rect) {
 /// The result in a few words, and what it means.
 fn headline(o: &Outcome) -> (String, &'static str) {
     if o.args.is_empty() {
-        let title = if o.unknown() > 0 { "NOT SETTLED" } else { "STOCK WINS" };
-        let text = match (o.unknown(), o.trials.iter().any(|t| t.kept)) {
-            (1.., _) => "Some tests couldn't run at all.",
-            (_, true) => "One setting looked faster, but didn't pass the last race.",
-            _ => "Nothing it tried was clearly faster.",
-        };
-        return (title.into(), text);
+        if o.stock_was_fastest() {
+            return ("STOCK WINS".into(), "Nothing beat the defaults twice.");
+        }
+        return ("NOT SETTLED".into(), "No winner. Keeping the defaults for now.");
     }
     let title = match (percent(o.after.write, o.before.write), percent(o.after.read, o.before.read)) {
         (writes @ 3.0.., _) => format!("{writes:.0}% FASTER"),
         (_, reads @ 10.0..) => format!("READS {reads:.0}% FASTER"),
         _ => format!("EDITS {:.1}x AS FAST", o.after.edit / o.before.edit.max(0.1)),
     };
-    (title, "Won twice, so it wasn't luck.")
+    let incomplete = o.unknown() > 0 || o.trials.iter().any(|t| t.busy.is_some());
+    (title, if incomplete { "Beat stock twice. Some tests were inconclusive." } else { "Beat stock twice." })
 }
 
 fn before_and_after(buf: &mut Buffer, t: &Theme, area: Rect, o: &Outcome) {
     let (b, a) = (&o.before, &o.after);
     let (title, text) = headline(o);
+    let color = if o.no_winner() { t.hot } else { t.good };
     if area.height < 8 {
         let old = if o.args.is_empty() { String::new() } else { format!("{:.0} ━━▶ ", words(b.write)) };
         let x = put(buf, area, 0, 0, &format!("Writes {old}{:.0} words a second", words(a.write)), ink(t.text));
-        put(buf, area, x + 3, 0, &title, bold(t.good));
+        put(buf, area, x + 3, 0, &title, bold(color));
         return;
     }
     let (writes, reads) = (percent(a.write, b.write), percent(a.read, b.read));
@@ -725,7 +726,7 @@ fn before_and_after(buf: &mut Buffer, t: &Theme, area: Rect, o: &Outcome) {
     }
     let x = words_a_second(buf, t, area, x, 1) + 4;
     let side = Rect { x: area.x + x, width: area.width.saturating_sub(x), ..area };
-    put(buf, side, 0, 1, &title, bold(t.good));
+    put(buf, side, 0, 1, &title, bold(color));
     let y = para(buf, side, 2, text, ink(t.text));
     if y <= 4 {
         para(buf, side, y.max(4), "You read about 4 words a second.", ink(t.dim));

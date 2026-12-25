@@ -14,27 +14,29 @@ which gets heavier as the tuning goes on.
 
 ## What it found on one PC
 
-Measured with an RTX 4090. "Before" is plain llama.cpp with its default speed settings and room for
-16,384 tokens. The numbers are from the last race, after both got a fresh start. Speeds are in words, at about 0.75 words
-per token.
+Measured with an RTX 4090 on 21 models, with a separate timing script, against plain llama.cpp with its default settings.
+**5 of the 21 got noticeably faster. The other 16 didn't.**
 
-| Model | Before | After | |
-|---|---|---|---|
-| Qwen3.8 27B (4-bit) | writes 38 words a second | **63** | 64% faster |
-| Muse Glimmer 1.5 30B (4-bit), with its guesser file | writes 40 words a second | **92** | 130% faster |
-| Nemotron Labs Cascade 3 30B (4-bit), too big for the card | reads 1,561 words a second | **3,796** | 143% faster, same writing speed |
+| Model | Speed vs. stock | Speed vs. the one obvious setting by hand |
+|---|---|---|
+| Muse Glimmer 1.5 30B, with its guesser file | **2.46×** | 1.17× |
+| Gemma 4 E4B, with its guesser file | **1.98×** | 1.02× |
+| Qwen3.8 27B | **1.84×** | 1.00× |
+| NemoChonk Nano 95B, too big for the card | **1.41×** | 1.46× |
+| Gemma 4 26B, with its guesser file | **1.37×** | 0.96× |
 
-These were measured with version 0.1.
+Most of the gains come from switching on a guesser, a small helper that llama.cpp leaves off for files you load yourself.
+**If your model has no guesser, expect little.** If you already know which setting to switch on, you'll mostly get the same
+speed by hand. What DOOMFORGE adds is finding it and checking that it's really faster and still answers well.
 
-The first two gains come from switching on a guesser, a small helper that llama.cpp leaves off for files you load
-yourself. **If your model has no guesser and already fits on your card, expect little.** Faster reading only shows on
-long messages: for the third model it saves about a second on 2,600 words. When stock is fastest, DOOMFORGE tells you so.
+That missed [the bar set for this version](bench/README.md), which is why 0.2 isn't released.
+[All 21 results, with the failures](bench/results/rtx-4090.md)
 
 ## Get it
 
 You need Linux and at least one AI model.
 
-**Ready-made:** pick a file on the [releases page](https://github.com/itsMattGuenther/doomforge/releases): `x64` for most
+**Ready-made builds:** when a version is published, pick a file on the [releases page](https://github.com/itsMattGuenther/doomforge/releases): `x64` for most
 PCs, `arm64` for machines like the DGX Spark. The `silent` ones have no music and need nothing from your system.
 
 ```bash
@@ -59,7 +61,8 @@ Page 4 shows where it looked and what it found. For another place, start it once
 ## Use it
 
 1. **Pick a model.** It shows which ones fit your graphics card, and tells you when a guesser file exists that you don't
-   have yet.
+   have yet. If it spots the same helper file in another folder, it shows you where to find it. A helper
+   made for the original model might not work on a modified version. Nothing is downloaded or moved.
 2. **Tune it.** Press Enter. A few minutes on a fast card, much longer without one. It shows the time left.
 3. **Use it.** Press Enter to chat in your browser, Y to copy the command that starts it, or A to see how to use it in
    your other apps.
@@ -83,7 +86,7 @@ remember things.
 ## Without the screens
 
 ```
-doomforge --list             the models it finds
+doomforge --list             models, helpers and where to find missing helpers
 doomforge --check            what slows down the models in your other apps
 doomforge --tune NAME        tune one
 doomforge --results          everything it measured
@@ -97,17 +100,23 @@ Add `--json` for scripts. For AI tools there's a skill, a short guide that teach
 It asks your llama.cpp which options it knows, and skips the rest.
 
 - **Guessers** (speculative decoding), built into the model or in a file next to it
-- **Reusing your own text**, for when you ask for a small change to something you pasted
+- **Reusing your own text**, for when most of the answer is a word-for-word copy of what you pasted. Renaming something all through a program was no faster on Devstral
 - **Prompt batch size**, for faster reading
 - **Only for models that don't fit on the card:** keeping the busiest experts on it, CPU threads, and how tightly to pack it
 
 How it keeps itself honest:
 
 - The winner races the defaults again, with a fresh start and new questions. Only those numbers count as the result.
-- Then both take a quiz of 60 lookups with known answers. A winner that gets clearly more wrong is out.
+- Both take a quiz of 60 lookups with known answers and try a long answer. A drop of three or more correct
+  answers rules out the challenger. If either side can't finish, there is no winner.
 - If another program keeps the graphics card busy, it names the program and times that test again. A disturbed test
   never wins.
-- If tests couldn't run, it says the result isn't settled.
+- A skipped, failed or disturbed test can leave the comparison unsettled. Keeping the defaults in that case
+  doesn't count as a win for stock. A setting that beat stock twice can still be worth using even if there were
+  other settings the engine couldn't try.
+
+For a separate timing check, [the benchmark](bench/README.md) compares the winning settings against two
+defaults and a setting chosen by hand. It uses different prompts and measures the whole wait for each answer.
 
 ## What it can't tell you
 

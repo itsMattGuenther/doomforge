@@ -24,14 +24,16 @@ NAME is any part of a name from `--list`. If it matches more than one, the error
 - Run it in the background or with a long timeout. Stopping it is safe: nothing is saved.
 - If it refuses, it says why: the card isn't used, the engine is too old, another program is on the card, or the PC runs on battery. Tell the person and fix the cause. `--anyway` skips these checks, so use it only when the person says so.
 - `--context N` sets how many tokens the model can keep in mind. The choice is remembered.
+- Check `guesser_elsewhere` first. It points to an existing file that may be worth trying. If `made_for_the_original_model` is true, it may not work with this variant.
 - Ask before `--keep on`, and before downloading anything it suggests.
 
 ## Reading the result
 
 - `in_plain_english` is the summary. Quote it instead of making up your own.
-- `before` and `after` come from the last race only, on questions the earlier tests didn't use.
-- `stock_was_fastest: true` is a real answer: the defaults are already best here.
-- `tests_that_could_not_run` above 0 means it isn't settled. Look at `problem` in `tests`.
+- For a winning setting, `before` and `after` come from the last race, on questions the earlier tests didn't use. With no winning setting both show stock.
+- `stock_was_fastest: true` means nothing DOOMFORGE tried beat stock twice. `no_winner: true` means the defaults are a fallback. Check `unsettled`, `note` and `disturbed`.
+- `tests_that_could_not_run` above 0 means it isn't settled. Look at `unsupported_tests` and `problem` in `tests`.
+- `speed_range` shows how much individual answers varied when there was a big spread.
 - `quiz` shows whether the answers stayed right. It catches a broken setting, not a slightly worse one.
 - `out_of_date` is set when the model or the engine changed since. Tune again.
 - `start_script` is a file that starts the model with these settings on http://127.0.0.1:8080. It needs no DOOMFORGE.
